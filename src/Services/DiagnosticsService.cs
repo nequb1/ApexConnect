@@ -1,0 +1,442 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading.Tasks;
+using ApexConnect.Models;
+using Microsoft.Win32;
+
+namespace ApexConnect.Services
+{
+    public static class DiagnosticsService
+    {
+        public static List<EndpointCheckResult> CreateDefaultEndpoints()
+        {
+            return new List<EndpointCheckResult>
+            {
+                new EndpointCheckResult { Host = "r5-crossplay.r5prod.stryder.respawn.com", Role = "Apex: Лобби / Stryder", Port = 443 },
+                new EndpointCheckResult { Host = "accounts.ea.com", Role = "EA: Авторизация", Port = 443 },
+                new EndpointCheckResult { Host = "signin.ea.com", Role = "EA: SSO токен", Port = 443 },
+                new EndpointCheckResult { Host = "gateway.ea.com", Role = "EA: Шлюз сервисов", Port = 443 },
+                new EndpointCheckResult { Host = "sdk.split.io", Role = "Apex: Split SDK", Port = 443 },
+                new EndpointCheckResult { Host = "api.steampowered.com", Role = "Steam: Auth Ticket", Port = 443 },
+                new EndpointCheckResult { Host = "www.youtube.com", Role = "YouTube: Сайт и API", Port = 443 },
+                new EndpointCheckResult { Host = "i.ytimg.com", Role = "YouTube: Медиа / Превью", Port = 443 },
+                new EndpointCheckResult { Host = "discord.com", Role = "Discord: Приложение / Web", Port = 443 },
+                new EndpointCheckResult { Host = "gateway.discord.gg", Role = "Discord: WebSocket Gateway", Port = 443 },
+                new EndpointCheckResult { Host = "kws4.web.telegram.org", Role = "Telegram: WS шлюз (apiws)", Port = 443 },
+                new EndpointCheckResult { Host = "web.telegram.org", Role = "Telegram: Web", Port = 443 }
+            };
+        }
+
+        public static async Task CheckEndpointAsync(EndpointCheckResult item, int? localProxyPort = null)
+        {
+            item.Status = CheckStatus.Pending;
+            item.Details = "Проверка DNS и TLS...";
+
+            IPAddress sysIp = null;
+            try
+            {
+                var sysAddrs = await Dns.GetHostAddressesAsync(item.Host).ConfigureAwait(false);
+                sysIp = sysAddrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? sysAddrs.FirstOrDefault();
+                item.SystemDns = sysIp != null ? sysIp.ToString() : "Не найден";
+            }
+            catch
+            {
+                item.SystemDns = "Ошибка DNS";
+            }
+
+            IPAddress dohIp = null;
+            try
+            {
+                var dohAddrs = await DohResolver.ResolveAsync(item.Host).ConfigureAwait(false);
+                dohIp = dohAddrs.FirstOrDefault();
+                item.DohDns = dohIp != null ? dohIp.ToString() : "Не найден";
+            }
+            catch
+            {
+                item.DohDns = "Ошибка DoH";
+            }
+
+            bool dnsPoisoned = sysIp == null ||
+                               IPAddress.IsLoopback(sysIp) ||
+                               sysIp.Equals(IPAddress.Any) ||
+                               (dohIp != null && item.SystemDns == "Ошибка DNS");
+
+            var sw = Stopwatch.StartNew();
+            bool timedOut = false;
+            Exception failureEx = null;
+            try
+            {
+                if (localProxyPort.HasValue)
+                {
+                    await ProbeViaLocalProxyAsync(item.Host, item.Port, localProxyPort.Value).ConfigureAwait(false);
+                    sw.Stop();
+                    item.Latency = string.Format("{0} мс (Proxy)", sw.ElapsedMilliseconds);
+                    item.Status = CheckStatus.Ok;
+                    item.Details = "TLS успешно через User-Mode DPI / Failover";
+                    return;
+                }
+                else
+                {
+                    IPAddress target = sysIp ?? dohIp;
+                    if (target == null)
+                    {
+                        item.Latency = "—";
+                        item.Status = CheckStatus.Blocked;
+                        item.Details = "Не удалось разрешить домен (DNS заблокирован)";
+                        return;
+                    }
+
+                    await ProbeDirectTlsAsync(target, item.Host, item.Port).ConfigureAwait(false);
+                    sw.Stop();
+                    item.Latency = string.Format("{0} мс", sw.ElapsedMilliseconds);
+
+                    if (dnsPoisoned)
+                    {
+                        item.Status = CheckStatus.Warning;
+                        item.Details = "Системный DNS сбоит, но через DoH узел доступен";
+                    }
+                    else
+                    {
+                        item.Status = CheckStatus.Ok;
+                        item.Details = "Прямое TLS-соединение успешно";
+                    }
+                    return;
+                }
+            }
+            catch (System.TimeoutException ex)
+            {
+                sw.Stop();
+                timedOut = true;
+                failureEx = ex;
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                failureEx = ex;
+            }
+
+            if (failureEx != null)
+            {
+                if (await TryApplyTelegramCfFallbackAsync(item, dohIp ?? sysIp, sw.ElapsedMilliseconds).ConfigureAwait(false))
+                    return;
+
+                if (timedOut)
+                {
+                    item.Latency = string.Format("> {0} мс", Math.Max(1000, sw.ElapsedMilliseconds));
+                    item.Status = CheckStatus.Blocked;
+                    item.Details = "Таймаут (блокировка DPI/SNI или IP; добавьте резервный прокси в пул)";
+                }
+                else
+                {
+                    item.Latency = string.Format("{0} мс", sw.ElapsedMilliseconds);
+                    item.Status = CheckStatus.Blocked;
+                    item.Details = "Сброс DPI/сети: " + ShortenError(failureEx);
+                }
+            }
+        }
+
+        private static async Task<bool> TryApplyTelegramCfFallbackAsync(EndpointCheckResult item, IPAddress blockedIp, long directMs)
+        {
+            if (item == null || string.IsNullOrEmpty(item.Host))
+                return false;
+
+            bool isTgWs = item.Host.Equals("kws4.web.telegram.org", StringComparison.OrdinalIgnoreCase);
+            bool isTgWeb = item.Host.Equals("web.telegram.org", StringComparison.OrdinalIgnoreCase);
+            if (!isTgWs && !isTgWeb)
+                return false;
+
+            try
+            {
+                var cfRes = await TelegramWsProxy.ProbeCfWsRelayForDiagnosticsAsync(4, System.Threading.CancellationToken.None).ConfigureAwait(false);
+                if (cfRes == null || !cfRes.Item1)
+                    return false;
+
+                string ipTag = blockedIp != null ? blockedIp.ToString() : "149.154.167.99";
+                if (isTgWs)
+                {
+                    item.Status = CheckStatus.Ok;
+                    item.Latency = string.Format("{0} мс (CF WS)", cfRes.Item3);
+                    item.Details = string.Format("Доступен через CF WS шлюз {0} (прямой IP {1} заблокирован)", cfRes.Item2, ipTag);
+                }
+                else
+                {
+                    item.Status = CheckStatus.Warning;
+                    item.Latency = string.Format("> {0} мс (блок IP)", Math.Max(1000, directMs));
+                    item.Details = string.Format("IP {0} заблокирован: Telegram Desktop работает через TG WS (1443 -> {1}), Web — через внешний прокси", ipTag, cfRes.Item2);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static async Task<string> ProbeProxyPoolAsync(AppConfig config, int selfPort)
+        {
+            var pool = TlsBypassEngine.ParseProxyPool(config);
+            if (pool.Count == 0)
+                return "Пул резервных прокси пуст.";
+
+            var lines = new List<string>();
+            int alive = 0;
+            foreach (var entry in pool)
+            {
+                if ((entry.Host == "127.0.0.1" || entry.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) &&
+                    entry.Port == selfPort)
+                    continue;
+
+                var sw = Stopwatch.StartNew();
+                bool ok = false;
+                try
+                {
+                    using (var tcp = new TcpClient())
+                    {
+                        await WaitWithTimeoutAsync(tcp.ConnectAsync(entry.Host, entry.Port), 2000).ConfigureAwait(false);
+                        ok = tcp.Connected;
+                    }
+                }
+                catch { }
+                sw.Stop();
+
+                if (ok)
+                {
+                    alive++;
+                    lines.Add(string.Format("[OK] {0} ({1} мс)", entry.DisplayName, sw.ElapsedMilliseconds));
+                }
+                else
+                {
+                    lines.Add(string.Format("[НЕТ ОТВЕТА] {0}", entry.DisplayName));
+                }
+            }
+
+            return string.Format("Доступно прокси в пуле: {0} из {1}\n{2}", alive, lines.Count, string.Join("\n", lines));
+        }
+
+        private static async Task WaitWithTimeoutAsync(Task task, int timeoutMs)
+        {
+            using (var delayCts = new System.Threading.CancellationTokenSource())
+            {
+                Task delayTask = Task.Delay(timeoutMs, delayCts.Token);
+                if (await Task.WhenAny(task, delayTask).ConfigureAwait(false) != task)
+                {
+                    var unused = task.ContinueWith(
+                        t => { var ignored = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                    throw new System.TimeoutException();
+                }
+                delayCts.Cancel();
+            }
+            await task.ConfigureAwait(false);
+        }
+
+        private static async Task<int> ReadWithTimeoutAsync(Stream stream, byte[] buf, int offset, int count, int timeoutMs)
+        {
+            Task<int> readTask = stream.ReadAsync(buf, offset, count);
+            await WaitWithTimeoutAsync(readTask, timeoutMs).ConfigureAwait(false);
+            return await readTask.ConfigureAwait(false);
+        }
+
+        private static async Task AuthenticateModernTlsAsync(SslStream ssl, string host, int timeoutMs)
+        {
+            // Let Windows SChannel negotiate modern TLS (1.3 + 1.2) natively like browsers; fall back cleanly to Tls12 only if needed
+            bool needFallback = false;
+            try
+            {
+                await WaitWithTimeoutAsync(
+                    ssl.AuthenticateAsClientAsync(host, null, System.Security.Authentication.SslProtocols.None, false),
+                    timeoutMs).ConfigureAwait(false);
+                return;
+            }
+            catch (System.TimeoutException)
+            {
+                throw;
+            }
+            catch
+            {
+                needFallback = true;
+            }
+
+            if (needFallback)
+            {
+                await WaitWithTimeoutAsync(
+                    ssl.AuthenticateAsClientAsync(host, null, System.Security.Authentication.SslProtocols.Tls12, false),
+                    timeoutMs).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task ProbeDirectTlsAsync(IPAddress ip, string sniHost, int port)
+        {
+            using (var tcp = new TcpClient { NoDelay = true })
+            {
+                await WaitWithTimeoutAsync(tcp.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
+
+                using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errs) => true))
+                {
+                    await AuthenticateModernTlsAsync(ssl, sniHost, 3200).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private static async Task ProbeViaLocalProxyAsync(string host, int port, int proxyPort)
+        {
+            using (var tcp = new TcpClient { NoDelay = true })
+            {
+                await WaitWithTimeoutAsync(tcp.ConnectAsync(IPAddress.Loopback, proxyPort), 3000).ConfigureAwait(false);
+
+                NetworkStream ns = tcp.GetStream();
+                byte[] req = Encoding.ASCII.GetBytes(string.Format("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n\r\n", host, port));
+                await ns.WriteAsync(req, 0, req.Length).ConfigureAwait(false);
+
+                byte[] buf = new byte[1024];
+                int n = await ReadWithTimeoutAsync(ns, buf, 0, buf.Length, 4500).ConfigureAwait(false);
+                string header = Encoding.ASCII.GetString(buf, 0, n);
+                int eol = header.IndexOf('\r');
+                string statusLine = eol > 0 ? header.Substring(0, eol) : header;
+                if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) || statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                    throw new Exception("Прокси вернул отказ (узел не найден)");
+
+                using (var ssl = new SslStream(ns, false, (sender, cert, chain, errs) => true))
+                {
+                    await AuthenticateModernTlsAsync(ssl, host, 12000).ConfigureAwait(false);
+                }
+            }
+        }
+
+        public static List<ConflictItem> ScanJavelinAndSystemConflicts()
+        {
+            var items = new List<ConflictItem>();
+
+            string[] suspectServices = { "GoodbyeDPI" };
+            ServiceController[] services = null;
+            ServiceController[] drivers = null;
+            try
+            {
+                services = ServiceController.GetServices();
+                drivers = ServiceController.GetDevices();
+                foreach (var svc in services.Concat(drivers))
+                {
+                    if (suspectServices.Any(s => svc.ServiceName.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        if (svc.Status == ServiceControllerStatus.Running || svc.Status == ServiceControllerStatus.StartPending)
+                        {
+                            items.Add(new ConflictItem
+                            {
+                                Name = string.Format("Активная сторонняя служба: {0}", svc.ServiceName),
+                                Type = "Driver/Service",
+                                Severity = "Warning",
+                                Description = "Сторонний DPI-сервис может дублировать встроенный движок.",
+                                TargetId = svc.ServiceName,
+                                CanAutoFix = true
+                            });
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (services != null) foreach (var s in services) { try { s.Dispose(); } catch { } }
+                if (drivers != null) foreach (var d in drivers) { try { d.Dispose(); } catch { } }
+            }
+
+            var processChecks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "goodbyedpi", "Сторонний процесс GoodbyeDPI может мешать встроенному DPI-движку." },
+                { "vgtray", "Riot Vanguard активен в трее — известный конфликт с EA Javelin (зависание на запуске)." },
+                { "Proxifier", "Proxifier перехватывает драйверные сокеты и может блокироваться Javelin." }
+            };
+
+            foreach (var kv in processChecks)
+            {
+                try
+                {
+                    if (NetworkFixerService.IsProcessRunning(kv.Key))
+                    {
+                        items.Add(new ConflictItem
+                        {
+                            Name = string.Format("Процесс: {0}.exe", kv.Key),
+                            Type = "Process",
+                            Severity = kv.Key == "vgtray" ? "Warning" : "Critical",
+                            Description = kv.Value,
+                            TargetId = kv.Key,
+                            CanAutoFix = true
+                        });
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL", false))
+                {
+                    object val = key != null ? key.GetValue("ManualCredValidation") : null;
+                    if (val == null || Convert.ToInt32(val) != 0)
+                    {
+                        items.Add(new ConflictItem
+                        {
+                            Name = "SCHANNEL ManualCredValidation",
+                            Type = "Registry",
+                            Severity = "Info",
+                            Description = "Параметр ManualCredValidation=0 помогает при зависании TLS-авторизации EA на Windows.",
+                            TargetId = "SCHANNEL",
+                            CanAutoFix = true
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string hostsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+                if (File.Exists(hostsPath))
+                {
+                    string[] lines = File.ReadAllLines(hostsPath);
+                    bool hasExternalEa = lines.Any(l =>
+                        !l.TrimStart().StartsWith("#") &&
+                        (l.IndexOf("stryder.respawn.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         l.IndexOf("ea.com", StringComparison.OrdinalIgnoreCase) >= 0));
+                    bool managedByUs = lines.Any(l => l.Contains("# BEGIN APEXCONNECT"));
+
+                    if (hasExternalEa && !managedByUs)
+                    {
+                        items.Add(new ConflictItem
+                        {
+                            Name = "Сторонние записи EA/Respawn в hosts",
+                            Type = "Hosts",
+                            Severity = "Warning",
+                            Description = "В файле hosts найдены старые IP для EA/Respawn — устаревший IP вызывает бесконечную загрузку.",
+                            TargetId = "HOSTS_CLEAN",
+                            CanAutoFix = true
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            return items;
+        }
+
+        private static string ShortenError(Exception ex)
+        {
+            string msg = (ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message))
+                ? ex.InnerException.Message
+                : ex.Message;
+
+            if (string.IsNullOrWhiteSpace(msg)) return "Неизвестная ошибка";
+            int dot = msg.IndexOf('.');
+            string s = dot > 12 ? msg.Substring(0, dot) : msg;
+            return s.Length > 75 ? s.Substring(0, 75) + "..." : s;
+        }
+    }
+}

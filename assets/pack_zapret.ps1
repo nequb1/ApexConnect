@@ -1,0 +1,153 @@
+﻿$ErrorActionPreference = "Stop"
+
+$srcRoot = "C:\Users\ne_qub1\Downloads\zapret-discord-youtube-1.10.4"
+$assetsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$stage = Join-Path $env:TEMP ("apexconnect_zapret_stage_" + [Guid]::NewGuid().ToString("N"))
+$zipOut = Join-Path $assetsDir "zapret_bundle.zip"
+
+New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage "lists") -Force | Out-Null
+
+# Copy ALL binary files from zapret\bin (winws, WinDivert, cygwin1, and every .bin payload)
+Get-ChildItem (Join-Path $srcRoot "bin") -File | ForEach-Object {
+    Copy-Item $_.FullName -Destination (Join-Path $stage ("bin\" + $_.Name)) -Force
+}
+
+$listFiles = @(
+    "list-general.txt",
+    "list-google.txt",
+    "list-exclude.txt",
+    "ipset-exclude.txt",
+    "ipset-all.txt",
+    "list-general-user.txt",
+    "list-exclude-user.txt",
+    "ipset-exclude-user.txt"
+)
+
+foreach ($f in $listFiles) {
+    $p = Join-Path $srcRoot ("lists\" + $f)
+    if (Test-Path $p) {
+        Copy-Item $p -Destination (Join-Path $stage ("lists\" + $f)) -Force
+    }
+}
+
+# Ensure Telegram Web/WS & extra Discord domains are in list-general.txt, and exclude EA/Apex from WinDivert
+$listGeneral = Join-Path $stage "lists\list-general.txt"
+$extras = @(
+    "telegram.org",
+    "web.telegram.org",
+    "kws1.web.telegram.org",
+    "kws2.web.telegram.org",
+    "kws3.web.telegram.org",
+    "kws4.web.telegram.org",
+    "kws5.web.telegram.org",
+    "kws1-1.web.telegram.org",
+    "kws2-1.web.telegram.org",
+    "kws3-1.web.telegram.org",
+    "kws4-1.web.telegram.org",
+    "kws5-1.web.telegram.org",
+    "kws203.web.telegram.org",
+    "pluto.web.telegram.org",
+    "venus.web.telegram.org",
+    "aurora.web.telegram.org",
+    "vesta.web.telegram.org",
+    "flora.web.telegram.org",
+    "t.me",
+    "telegra.ph",
+    "telesco.pe",
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "updates.discord.com",
+    "dl.discordapp.net",
+    "status.discord.com",
+    "roblox.com",
+    "rbxcdn.com",
+    "robloxlabs.com",
+    "rbx.com",
+    "rbxinfra.net",
+    "twitch.tv",
+    "ttvnw.net",
+    "jtvnw.net",
+    "twitchcdn.net",
+    "ext-twitch.tv",
+    "twitchsvc.net",
+    "live-video.net",
+    "soundcloud.com",
+    "sndcdn.com",
+    "rutracker.org",
+    "rutracker.net",
+    "rutracker.nl",
+    "rutracker.cc",
+    "t-ru.org",
+    "nnmclub.to",
+    "nnm-club.me",
+    "nnm-club.name",
+    "nnmstatic.win",
+    "4pda.to",
+    "4pda.ru",
+    "4pda.ws",
+    "twitter.com",
+    "twimg.com",
+    "t.co",
+    "x.com",
+    "tweetdeck.com"
+)
+Add-Content -Path $listGeneral -Value ("`r`n" + ($extras -join "`r`n")) -Encoding UTF8
+
+$listExclude = Join-Path $stage "lists\list-exclude.txt"
+Add-Content -Path $listExclude -Value "`r`nea.com`r`nrespawn.com`r`nsplit.io" -Encoding UTF8
+
+# Extract all 22 presets from general*.bat in recommended order
+$order = @(
+    @{ File = "general (FAKE TLS AUTO).bat"; Name = "FAKE TLS AUTO (Рекомендуемый)" },
+    @{ File = "general (ALT).bat"; Name = "ALT (fake + fakedsplit + ts)" },
+    @{ File = "general (ALT2).bat"; Name = "ALT2 (multisplit 652 + badseq)" },
+    @{ File = "general (ALT5).bat"; Name = "ALT5 (syndata + multidisorder)" },
+    @{ File = "general (ALT6).bat"; Name = "ALT6 (multisplit 681)" },
+    @{ File = "general (ALT7).bat"; Name = "ALT7 (multisplit sniext+1 + syndata)" },
+    @{ File = "general (ALT11).bat"; Name = "ALT11 (fake + multisplit 664 + ts)" },
+    @{ File = "general (FAKE TLS AUTO ALT2).bat"; Name = "FAKE TLS AUTO ALT2 (badseq)" },
+    @{ File = "general (FAKE TLS AUTO ALT3).bat"; Name = "FAKE TLS AUTO ALT3 (ts)" },
+    @{ File = "general (FAKE TLS AUTO ALT).bat"; Name = "FAKE TLS AUTO ALT (fakedsplit + badseq)" },
+    @{ File = "general.bat"; Name = "Standard (general — multisplit 568)" },
+    @{ File = "general (ALT3).bat"; Name = "ALT3 (hostfakesplit ya.ru)" },
+    @{ File = "general (ALT4).bat"; Name = "ALT4 (fake + multisplit + badseq 1000)" },
+    @{ File = "general (ALT8).bat"; Name = "ALT8 (fake + badseq 2)" },
+    @{ File = "general (ALT9).bat"; Name = "ALT9 (hostfakesplit ozon.ru)" },
+    @{ File = "general (ALT10).bat"; Name = "ALT10 (fake + ts)" },
+    @{ File = "general (ALT12).bat"; Name = "ALT12 (fake + multisplit + hostfakesplit)" },
+    @{ File = "general (ALT13).bat"; Name = "ALT13 (hostfakesplit mail.ru)" },
+    @{ File = "general (SIMPLE FAKE).bat"; Name = "SIMPLE FAKE (ts + google)" },
+    @{ File = "general (SIMPLE FAKE ALT).bat"; Name = "SIMPLE FAKE ALT (badseq 2)" },
+    @{ File = "general (SIMPLE FAKE ALT2).bat"; Name = "SIMPLE FAKE ALT2 (ts + stun2)" },
+    @{ File = "general (EXP).bat"; Name = "EXP (quic + multisplit + hostfakesplit)" }
+)
+
+$presetLines = New-Object System.Collections.Generic.List[string]
+foreach ($item in $order) {
+    $batPath = Join-Path $srcRoot $item.File
+    if (!(Test-Path $batPath)) { continue }
+    $raw = (Get-Content $batPath -Raw) -replace "\^\r?\n", " "
+    if ($raw -match 'winws\.exe"\s+(.+)$') {
+        $args = $Matches[1].Trim()
+        # Collapse whitespace, resolve bat variables/escapes into runtime placeholders {BIN} and {LISTS}
+        $args = ($args -replace "\s+", " ").Trim()
+        $args = $args -replace "\^!", "!"
+        $args = $args -replace "%GameFilterTCP%", "12"
+        $args = $args -replace "%GameFilterUDP%", "12"
+        $args = $args -replace "%BIN%", "{BIN}"
+        $args = $args -replace "%LISTS%", "{LISTS}"
+        $presetLines.Add($item.Name + "`t" + $args)
+    }
+}
+
+$presetsFile = Join-Path $stage "presets.tsv"
+[System.IO.File]::WriteAllLines($presetsFile, $presetLines, (New-Object System.Text.UTF8Encoding($false)))
+
+if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipOut, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+
+Remove-Item $stage -Recurse -Force
+Write-Host ("Bundle created: " + $zipOut + " (" + [Math]::Round((Get-Item $zipOut).Length / 1KB, 1) + " KB), Presets=" + $presetLines.Count)

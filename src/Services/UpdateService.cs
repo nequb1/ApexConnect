@@ -1,0 +1,192 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+namespace ApexConnect.Services
+{
+    public class UpdateCheckResult
+    {
+        public bool HasUpdate { get; set; }
+        public string CurrentVersion { get; set; }
+        public string LatestVersion { get; set; }
+        public string DownloadUrl { get; set; }
+        public string HtmlUrl { get; set; }
+        public string ReleaseNotes { get; set; }
+        public string Error { get; set; }
+    }
+
+    public static class UpdateService
+    {
+        public const string CurrentVersion = "2.0.0";
+        public const string DefaultRepoSlug = "nequb1/ApexConnect";
+
+        private static readonly HttpClient Http = CreateClient();
+
+        private static HttpClient CreateClient()
+        {
+            var handler = new HttpClientHandler { UseProxy = false };
+            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "ApexConnect/" + CurrentVersion);
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+            return client;
+        }
+
+        public static async Task<UpdateCheckResult> CheckForUpdateAsync(string repoSlug, CancellationToken ct)
+        {
+            string slug = string.IsNullOrWhiteSpace(repoSlug) ? DefaultRepoSlug : repoSlug.Trim();
+            var result = new UpdateCheckResult { CurrentVersion = CurrentVersion };
+            try
+            {
+                string url = string.Format("https://api.github.com/repos/{0}/releases/latest", slug);
+                using (var resp = await Http.GetAsync(url, ct).ConfigureAwait(false))
+                {
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        result.Error = string.Format("GitHub HTTP {0}", (int)resp.StatusCode);
+                        return result;
+                    }
+
+                    string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var serializer = new JavaScriptSerializer();
+                    var root = serializer.Deserialize<Dictionary<string, object>>(json);
+                    if (root == null)
+                    {
+                        result.Error = "Пустой ответ GitHub";
+                        return result;
+                    }
+
+                    string tag = root.ContainsKey("tag_name") ? Convert.ToString(root["tag_name"]) : "";
+                    string cleanLatest = (tag ?? "").Trim().TrimStart('v', 'V');
+                    result.LatestVersion = cleanLatest;
+                    result.HtmlUrl = root.ContainsKey("html_url") ? Convert.ToString(root["html_url"]) : "";
+                    result.ReleaseNotes = root.ContainsKey("body") ? Convert.ToString(root["body"]) : "";
+
+                    if (root.ContainsKey("assets") && root["assets"] is ArrayList)
+                    {
+                        foreach (object item in (ArrayList)root["assets"])
+                        {
+                            var asset = item as Dictionary<string, object>;
+                            if (asset == null) continue;
+                            string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"]) : "";
+                            if (string.Equals(name, "ApexConnect.exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                result.DownloadUrl = asset.ContainsKey("browser_download_url")
+                                    ? Convert.ToString(asset["browser_download_url"])
+                                    : "";
+                                break;
+                            }
+                        }
+                    }
+
+                    Version vCur, vLat;
+                    if (Version.TryParse(CurrentVersion, out vCur) &&
+                        Version.TryParse(cleanLatest, out vLat) &&
+                        vLat > vCur &&
+                        !string.IsNullOrEmpty(result.DownloadUrl))
+                    {
+                        result.HasUpdate = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                result.Error = ex.Message;
+            }
+            return result;
+        }
+
+        public static async Task DownloadAndScheduleInstallAsync(string downloadUrl, Action<int> onProgress, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(downloadUrl))
+                throw new InvalidOperationException("Ссылка на обновление отсутствует.");
+
+            string updateDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ApexConnect",
+                "update");
+            if (!Directory.Exists(updateDir))
+                Directory.CreateDirectory(updateDir);
+
+            string newExe = Path.Combine(updateDir, "ApexConnect.exe.new");
+            if (File.Exists(newExe))
+                File.Delete(newExe);
+
+            using (var resp = await Http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            {
+                resp.EnsureSuccessStatusCode();
+                long? total = resp.Content.Headers.ContentLength;
+                using (var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                using (var dst = new FileStream(newExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                {
+                    byte[] buf = new byte[65536];
+                    long readSum = 0;
+                    int lastPct = -1;
+                    while (true)
+                    {
+                        int n = await src.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
+                        readSum += n;
+                        if (total.HasValue && total.Value > 0 && onProgress != null)
+                        {
+                            int pct = (int)Math.Min(100, (readSum * 100) / total.Value);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                onProgress(pct);
+                            }
+                        }
+                    }
+                }
+            }
+
+            var fi = new FileInfo(newExe);
+            if (!fi.Exists || fi.Length < 500 * 1024)
+                throw new InvalidOperationException("Скачанный файл обновления повреждён.");
+
+            using (var fs = File.OpenRead(newExe))
+            {
+                if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z')
+                    throw new InvalidOperationException("Скачанный файл не является исполняемым PE-файлом.");
+            }
+
+            string currentExe = Assembly.GetExecutingAssembly().Location;
+            int pid = Process.GetCurrentProcess().Id;
+            string cmdPath = Path.Combine(updateDir, "apply_update.cmd");
+
+            string script = string.Format(
+                "@echo off\r\n" +
+                "chcp 65001 > nul\r\n" +
+                ":waitloop\r\n" +
+                "tasklist /FI \"PID eq {0}\" 2>nul | find \"{0}\" >nul\r\n" +
+                "if not errorlevel 1 (\r\n" +
+                "  ping 127.0.0.1 -n 2 > nul\r\n" +
+                "  goto waitloop\r\n" +
+                ")\r\n" +
+                "copy /y \"{1}\" \"{2}\" > nul\r\n" +
+                "del /f /q \"{1}\" > nul 2>&1\r\n" +
+                "start \"\" \"{2}\"\r\n" +
+                "del \"%~f0\"\r\n",
+                pid, newExe, currentExe);
+
+            File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = "/c \"" + cmdPath + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            });
+        }
+    }
+}
