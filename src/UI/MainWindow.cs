@@ -2166,6 +2166,7 @@ namespace ApexConnect.UI
             {
                 await UpdateService.DownloadAndScheduleInstallAsync(
                     _pendingUpdate.DownloadUrl,
+                    _pendingUpdate.IsInstallerAsset,
                     pct => Dispatcher.BeginInvoke(new Action(() =>
                     {
                         if (_topUpdateBtn != null) _topUpdateBtn.Content = string.Format("Загрузка {0}%", pct);

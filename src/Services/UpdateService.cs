@@ -15,6 +15,7 @@ namespace ApexConnect.Services
     public class UpdateCheckResult
     {
         public bool HasUpdate { get; set; }
+        public bool IsInstallerAsset { get; set; }
         public string CurrentVersion { get; set; }
         public string LatestVersion { get; set; }
         public string DownloadUrl { get; set; }
@@ -71,24 +72,39 @@ namespace ApexConnect.Services
 
                     if (root.ContainsKey("assets") && root["assets"] is ArrayList)
                     {
+                        string setupUrl = "";
                         foreach (object item in (ArrayList)root["assets"])
                         {
                             var asset = item as Dictionary<string, object>;
                             if (asset == null) continue;
                             string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"]) : "";
-                            if (string.Equals(name, "ApexConnect.exe", StringComparison.OrdinalIgnoreCase))
+                            string dl = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"]) : "";
+                            if (string.Equals(name, "ApexConnect.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
                             {
-                                result.DownloadUrl = asset.ContainsKey("browser_download_url")
-                                    ? Convert.ToString(asset["browser_download_url"])
-                                    : "";
+                                result.DownloadUrl = dl;
+                                result.IsInstallerAsset = false;
                                 break;
                             }
+                            if (string.Equals(name, "ApexConnectSetup.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                            {
+                                setupUrl = dl;
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(result.DownloadUrl) && !string.IsNullOrEmpty(setupUrl))
+                        {
+                            result.DownloadUrl = setupUrl;
+                            result.IsInstallerAsset = true;
                         }
                     }
 
+                    string normLatest = string.IsNullOrEmpty(cleanLatest) || cleanLatest.Contains(".")
+                        ? cleanLatest
+                        : (cleanLatest + ".0.0");
+
                     Version vCur, vLat;
                     if (Version.TryParse(CurrentVersion, out vCur) &&
-                        Version.TryParse(cleanLatest, out vLat) &&
+                        Version.TryParse(normLatest, out vLat) &&
                         vLat > vCur &&
                         !string.IsNullOrEmpty(result.DownloadUrl))
                     {
@@ -103,7 +119,7 @@ namespace ApexConnect.Services
             return result;
         }
 
-        public static async Task DownloadAndScheduleInstallAsync(string downloadUrl, Action<int> onProgress, CancellationToken ct)
+        public static async Task DownloadAndScheduleInstallAsync(string downloadUrl, bool isInstallerAsset, Action<int> onProgress, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(downloadUrl))
                 throw new InvalidOperationException("Ссылка на обновление отсутствует.");
@@ -115,7 +131,7 @@ namespace ApexConnect.Services
             if (!Directory.Exists(updateDir))
                 Directory.CreateDirectory(updateDir);
 
-            string newExe = Path.Combine(updateDir, "ApexConnect.exe.new");
+            string newExe = Path.Combine(updateDir, isInstallerAsset ? "ApexConnectSetup.exe" : "ApexConnect.exe.new");
             if (File.Exists(newExe))
                 File.Delete(newExe);
 
@@ -159,6 +175,18 @@ namespace ApexConnect.Services
             }
 
             string currentExe = Assembly.GetExecutingAssembly().Location;
+            if (isInstallerAsset)
+            {
+                string targetDir = Path.GetDirectoryName(currentExe) ?? "";
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = newExe,
+                    Arguments = string.Format("--silent-update --dir=\"{0}\"", targetDir),
+                    UseShellExecute = true
+                });
+                return;
+            }
+
             int pid = Process.GetCurrentProcess().Id;
             string cmdPath = Path.Combine(updateDir, "apply_update.cmd");
 

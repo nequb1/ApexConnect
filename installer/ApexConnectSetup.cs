@@ -120,6 +120,7 @@ namespace ApexConnectInstaller
             string customDirArg = null;
             InstallerTheme initialTheme = DetectSystemLightTheme() ? InstallerTheme.Light : InstallerTheme.Dark;
             bool verifyUiOnly = false;
+            bool silentUpdate = false;
 
             if (args != null)
             {
@@ -140,7 +141,15 @@ namespace ApexConnectInstaller
                         customDirArg = raw.Substring(6).Trim('"');
                     else if (string.Equals(raw, "--verify-ui", StringComparison.OrdinalIgnoreCase))
                         verifyUiOnly = true;
+                    else if (string.Equals(raw, "--silent-update", StringComparison.OrdinalIgnoreCase))
+                        silentUpdate = true;
                 }
+            }
+
+            if (silentUpdate && !string.IsNullOrWhiteSpace(customDirArg))
+            {
+                SetupWindow.RunSilentUpdate(customDirArg);
+                return;
             }
 
             // If launched directly as Uninstall.exe from installation folder, enter uninstall mode automatically
@@ -1490,6 +1499,54 @@ namespace ApexConnectInstaller
                 MessageBox.Show(this, "Ошибка при удалении:\n" + ex.Message, AppName, MessageBoxButton.OK, MessageBoxImage.Error);
                 _currentStep = 0;
                 RenderCurrentStep();
+            }
+        }
+
+        internal static void RunSilentUpdate(string targetDir)
+        {
+            try
+            {
+                // Give the old ApexConnect instance a moment to exit gracefully before force-killing
+                for (int i = 0; i < 12; i++)
+                {
+                    var procs = Process.GetProcessesByName("ApexConnect");
+                    bool any = procs.Length > 0;
+                    foreach (var p in procs) { try { p.Dispose(); } catch { } }
+                    if (!any) break;
+                    Thread.Sleep(250);
+                }
+
+                StopRunningProcesses();
+                Thread.Sleep(200);
+
+                if (!Directory.Exists(targetDir))
+                    Directory.CreateDirectory(targetDir);
+
+                string targetExe = System.IO.Path.Combine(targetDir, "ApexConnect.exe");
+                string targetCfg = System.IO.Path.Combine(targetDir, "ApexConnect.exe.config");
+                string targetUninst = System.IO.Path.Combine(targetDir, "Uninstall.exe");
+
+                ExtractResourceToFile("ApexConnect.exe", targetExe);
+                ExtractResourceToFile("ApexConnect.exe.config", targetCfg);
+                string selfPath = Assembly.GetExecutingAssembly().Location;
+                if (!string.Equals(selfPath, targetUninst, StringComparison.OrdinalIgnoreCase) && File.Exists(targetUninst))
+                {
+                    try { File.Copy(selfPath, targetUninst, true); } catch { }
+                }
+
+                if (File.Exists(targetExe))
+                {
+                    using (Process p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = targetExe,
+                        WorkingDirectory = targetDir,
+                        UseShellExecute = true
+                    })) { }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось автоматически обновить ApexConnect:\n" + ex.Message, AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
