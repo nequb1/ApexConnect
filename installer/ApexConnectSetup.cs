@@ -1327,14 +1327,20 @@ namespace ApexConnectInstaller
             }
         }
 
-        private bool RequiresElevationForDir(string dir)
+        private static bool IsProtectedDirectory(string dir)
         {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
             string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
             string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             return (!string.IsNullOrEmpty(pf) && dir.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
                    (!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
                    (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private bool RequiresElevationForDir(string dir)
+        {
+            return IsProtectedDirectory(dir);
         }
 
         private string GetTargetInstallDir()
@@ -1506,6 +1512,18 @@ namespace ApexConnectInstaller
         {
             try
             {
+                if (IsProtectedDirectory(targetDir) && !IsAdministrator())
+                {
+                    using (Process p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Assembly.GetExecutingAssembly().Location,
+                        Arguments = string.Format("--silent-update --dir=\"{0}\"", targetDir),
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    })) { }
+                    return;
+                }
+
                 // Give the old ApexConnect instance a moment to exit gracefully before force-killing
                 for (int i = 0; i < 12; i++)
                 {

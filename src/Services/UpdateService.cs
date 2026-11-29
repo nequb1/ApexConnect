@@ -51,7 +51,10 @@ namespace ApexConnect.Services
                 {
                     if (!resp.IsSuccessStatusCode)
                     {
-                        result.Error = string.Format("GitHub HTTP {0}", (int)resp.StatusCode);
+                        int code = (int)resp.StatusCode;
+                        result.Error = code == 404
+                            ? "Релизы на GitHub ещё не найдены (404)"
+                            : string.Format("GitHub HTTP {0}", code);
                         return result;
                     }
 
@@ -178,12 +181,16 @@ namespace ApexConnect.Services
             if (isInstallerAsset)
             {
                 string targetDir = Path.GetDirectoryName(currentExe) ?? "";
-                Process.Start(new ProcessStartInfo
+                bool needsAdmin = !NetworkFixerService.IsAdministrator() && IsProtectedInstallDir(targetDir);
+                var psi = new ProcessStartInfo
                 {
                     FileName = newExe,
                     Arguments = string.Format("--silent-update --dir=\"{0}\"", targetDir),
                     UseShellExecute = true
-                });
+                };
+                if (needsAdmin)
+                    psi.Verb = "runas";
+                using (Process p = Process.Start(psi)) { }
                 return;
             }
 
@@ -207,14 +214,25 @@ namespace ApexConnect.Services
 
             File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
 
-            Process.Start(new ProcessStartInfo
+            using (Process p = Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
                 Arguments = "/c \"" + cmdPath + "\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden
-            });
+            })) { }
+        }
+
+        private static bool IsProtectedInstallDir(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return (!string.IsNullOrEmpty(pf) && dir.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
+                   (!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
+                   (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
         }
     }
 }

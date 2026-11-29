@@ -184,37 +184,62 @@ namespace ApexConnect.UI
             return eff;
         }
 
-        public static Border CreateCard(UIElement child, Thickness? margin = null, Thickness? padding = null)
+        /// <summary>
+        /// Renders a soft shadow on a sibling background Border so child text avoids Effect rasterization
+        /// and retains native DirectWrite ClearType clarity.
+        /// </summary>
+        public static Border CreateShadowSurface(
+            UIElement child,
+            Brush background,
+            Brush borderBrush,
+            CornerRadius cornerRadius,
+            Thickness padding,
+            Thickness margin,
+            double shadowBlur,
+            double shadowOpacity,
+            double shadowDepth)
         {
-            // Keep DropShadowEffect on a sibling background layer so WPF renders child text
-            // directly via DirectWrite/ClearType instead of rasterizing text into an effect pass.
             var shadowLayer = new Border
             {
-                Background = BgCard,
-                BorderBrush = BorderGlass,
+                Background = background,
+                BorderBrush = borderBrush,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(16),
+                CornerRadius = cornerRadius,
                 IsHitTestVisible = false,
-                Effect = CreateSoftShadow(IsDarkTheme ? 24 : 20, IsDarkTheme ? 0.32 : 0.06, 4)
+                Effect = CreateSoftShadow(shadowBlur, shadowOpacity, shadowDepth)
             };
 
             var contentLayer = new Border
             {
-                Padding = padding ?? new Thickness(18, 16, 18, 16),
+                Padding = padding,
                 Background = Brushes.Transparent,
                 Child = child
             };
 
-            var cardGrid = new Grid();
-            cardGrid.Children.Add(shadowLayer);
-            cardGrid.Children.Add(contentLayer);
+            var surfaceGrid = new Grid();
+            surfaceGrid.Children.Add(shadowLayer);
+            surfaceGrid.Children.Add(contentLayer);
 
             return new Border
             {
-                Margin = margin ?? new Thickness(0, 0, 0, 12),
+                Margin = margin,
                 Background = Brushes.Transparent,
-                Child = cardGrid
+                Child = surfaceGrid
             };
+        }
+
+        public static Border CreateCard(UIElement child, Thickness? margin = null, Thickness? padding = null)
+        {
+            return CreateShadowSurface(
+                child,
+                BgCard,
+                BorderGlass,
+                new CornerRadius(16),
+                padding ?? new Thickness(18, 16, 18, 16),
+                margin ?? new Thickness(0, 0, 0, 12),
+                IsDarkTheme ? 24 : 20,
+                IsDarkTheme ? 0.32 : 0.06,
+                4);
         }
 
         public static TextBlock CreateTitle(string text, double size = 16)

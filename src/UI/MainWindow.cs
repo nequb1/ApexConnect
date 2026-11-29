@@ -150,6 +150,28 @@ namespace ApexConnect.UI
             return g;
         }
 
+        private static readonly string[] SupportedUiFonts =
+        {
+            "Segoe UI Variable Text",
+            "Segoe UI Variable Display",
+            "Segoe UI",
+            "Bahnschrift",
+            "Verdana"
+        };
+
+        private static string NormalizeUiFontFamily(string family)
+        {
+            if (!string.IsNullOrWhiteSpace(family))
+            {
+                foreach (string supported in SupportedUiFonts)
+                {
+                    if (supported.Equals(family.Trim(), StringComparison.OrdinalIgnoreCase))
+                        return supported;
+                }
+            }
+            return SupportedUiFonts[0];
+        }
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -159,6 +181,7 @@ namespace ApexConnect.UI
         {
             _startMinimizedArg = startMinimized;
             _config = LauncherService.LoadConfig();
+            _config.UiFontFamily = NormalizeUiFontFamily(_config.UiFontFamily);
 
             Title = "ApexConnect";
             double maxWorkW = Math.Max(780, SystemParameters.WorkArea.Width - 24);
@@ -184,7 +207,7 @@ namespace ApexConnect.UI
             };
             WindowChrome.SetWindowChrome(this, chrome);
 
-            string initFont = string.IsNullOrWhiteSpace(_config.UiFontFamily) ? "Segoe UI Variable Text" : _config.UiFontFamily;
+            string initFont = NormalizeUiFontFamily(_config.UiFontFamily);
             FontFamily = new FontFamily(initFont + ", Segoe UI");
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
@@ -533,18 +556,18 @@ namespace ApexConnect.UI
             WindowChrome.SetIsHitTestVisibleInChrome(_topUpdateBtn, true);
             pillInner.Children.Add(_topUpdateBtn);
 
-            var centerPill = new Border
-            {
-                Background = Theme.BgCard,
-                BorderBrush = Theme.BorderGlass,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(19),
-                Padding = isAdmin ? new Thickness(6, 5, 6, 5) : new Thickness(6, 4, 5, 4),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Effect = Theme.CreateSoftShadow(14, 0.06, 3),
-                Child = pillInner
-            };
+            var centerPill = Theme.CreateShadowSurface(
+                pillInner,
+                Theme.BgCard,
+                Theme.BorderGlass,
+                new CornerRadius(19),
+                isAdmin ? new Thickness(6, 5, 6, 5) : new Thickness(6, 4, 5, 4),
+                new Thickness(0),
+                14,
+                0.06,
+                3);
+            centerPill.HorizontalAlignment = HorizontalAlignment.Center;
+            centerPill.VerticalAlignment = VerticalAlignment.Center;
             WindowChrome.SetIsHitTestVisibleInChrome(centerPill, true);
             grid.Children.Add(centerPill);
 
@@ -1800,11 +1823,10 @@ namespace ApexConnect.UI
             familyRow.Children.Add(famLabel);
 
             _cmbUiFontFamily = new ComboBox { Width = 260, Height = 34, HorizontalAlignment = HorizontalAlignment.Left };
-            string[] fonts = { "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", "Bahnschrift", "Verdana" };
-            foreach (string f in fonts)
+            foreach (string f in SupportedUiFonts)
                 _cmbUiFontFamily.Items.Add(f);
-            string curFam = string.IsNullOrWhiteSpace(_config.UiFontFamily) ? "Segoe UI Variable Text" : _config.UiFontFamily;
-            int famIdx = Array.FindIndex(fonts, x => x.Equals(curFam, StringComparison.OrdinalIgnoreCase));
+            string curFam = NormalizeUiFontFamily(_config.UiFontFamily);
+            int famIdx = Array.FindIndex(SupportedUiFonts, x => x.Equals(curFam, StringComparison.OrdinalIgnoreCase));
             _cmbUiFontFamily.SelectedIndex = famIdx >= 0 ? famIdx : 0;
             _cmbUiFontFamily.SelectionChanged += (s, e) =>
             {
@@ -3203,6 +3225,7 @@ namespace ApexConnect.UI
             try { _proxy.Dispose(); } catch { }
             try { _tgWs.Dispose(); } catch { }
             try { EmbeddedZapretEngine.Stop(); } catch { }
+            try { Program.ReleaseSingleInstanceMutex(); } catch { }
         }
     }
 }
