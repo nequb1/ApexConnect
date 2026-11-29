@@ -106,6 +106,7 @@ namespace ApexConnect.Services
             }
 
             Stop();
+            Thread.Sleep(150);
 
             if (Directory.Exists(EngineRoot))
             {

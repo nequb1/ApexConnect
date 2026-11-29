@@ -29,12 +29,13 @@ namespace ApexConnect.Services
         public const string CurrentVersion = "1.0.0";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
 
-        private static readonly HttpClient Http = CreateClient();
+        private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
+        private static readonly HttpClient DownloadHttp = CreateClient(TimeSpan.FromSeconds(120));
 
-        private static HttpClient CreateClient()
+        private static HttpClient CreateClient(TimeSpan timeout)
         {
             var handler = new HttpClientHandler { UseProxy = false };
-            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+            var client = new HttpClient(handler) { Timeout = timeout };
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "ApexConnect/" + CurrentVersion);
             client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             return client;
@@ -138,7 +139,7 @@ namespace ApexConnect.Services
             if (File.Exists(newExe))
                 File.Delete(newExe);
 
-            using (var resp = await Http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            using (var resp = await DownloadHttp.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
             {
                 resp.EnsureSuccessStatusCode();
                 long? total = resp.Content.Headers.ContentLength;

@@ -263,7 +263,10 @@ namespace ApexConnect.Services
                 throw new InvalidOperationException("Не удалось открыть порт TG WS Proxy.");
 
             IsRunning = true;
-            LoggerService.Success(string.Format("TG WS Proxy (MTProto -> WebSocket) запущен на 127.0.0.1:{0}", ListenPort));
+            if (ListenPort != port)
+                LoggerService.Warn(string.Format("TG WS Proxy: порт {0} был занят — выбран свободный 127.0.0.1:{1}", port, ListenPort));
+            else
+                LoggerService.Success(string.Format("TG WS Proxy (MTProto -> WebSocket) запущен на 127.0.0.1:{0}", ListenPort));
             Task.Run(() => AcceptLoopAsync(_cts.Token));
             Task.Run(() => BackgroundWarmupCfDomainsAsync(_cts.Token));
             Task.Run(() => PeriodicHealthMonitorAsync(_cts.Token));
@@ -834,7 +837,14 @@ namespace ApexConnect.Services
             byte[] init64 = new byte[64];
             try
             {
-                await TlsBypassEngine.ReadExactAsync(clientStream, init64, 0, 64, ct).ConfigureAwait(false);
+                using (var initCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    initCts.CancelAfter(15000);
+                    using (initCts.Token.Register(() => { try { clientStream.Close(); } catch { } }))
+                    {
+                        await TlsBypassEngine.ReadExactAsync(clientStream, init64, 0, 64, initCts.Token).ConfigureAwait(false);
+                    }
+                }
             }
             catch
             {

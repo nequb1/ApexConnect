@@ -29,7 +29,7 @@ namespace ApexConnect.UI
     {
         private readonly TlsFragmentProxy _proxy = new TlsFragmentProxy();
         private readonly TelegramWsProxy _tgWs = new TelegramWsProxy();
-        private readonly AppConfig _config;
+        private AppConfig _config;
         private SteamApexInfo _steamInfo;
         private readonly ObservableCollection<EndpointCheckResult> _endpoints = new ObservableCollection<EndpointCheckResult>();
         private readonly DispatcherTimer _statusTimer;
@@ -136,6 +136,8 @@ namespace ApexConnect.UI
         private bool _forceRealExit;
         private Action<string> _logHandler;
         private System.Windows.Forms.NotifyIcon _trayIcon;
+        private EventWaitHandle _showWindowEvent;
+        private RegisteredWaitHandle _showWindowWaitHandle;
 
         private static readonly LinearGradientBrush PowerOnGradient = CreateCircleGrad(Color.FromRgb(0x9E, 0xF0, 0xC8), Color.FromRgb(0x4E, 0xD6, 0x9A));
         private static readonly LinearGradientBrush PowerOffGradient = CreateCircleGrad(Color.FromRgb(0xFB, 0xD2, 0xD4), Color.FromRgb(0xEF, 0x9C, 0xA0));
@@ -228,6 +230,7 @@ namespace ApexConnect.UI
             BuildLayout();
             CaptureAndApplyInitialTypography();
             SetupTrayIcon();
+            SetupShowWindowListener();
             SubscribeEvents();
 
             _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
@@ -959,23 +962,30 @@ namespace ApexConnect.UI
                 BorderBrush = Theme.BorderGlass,
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
-                Effect = Theme.CreateSoftShadow(14, 0.08, 3),
                 Margin = new Thickness(0, 0, 0, 8)
             };
             var launchTpl = new ControlTemplate(typeof(Button));
+            var lgrid = new FrameworkElementFactory(typeof(Grid));
+            var lshadow = new FrameworkElementFactory(typeof(Border), "shadowBd");
+            lshadow.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+            lshadow.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+            lshadow.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+            lshadow.SetValue(Border.CornerRadiusProperty, new CornerRadius(22));
+            lshadow.SetValue(UIElement.IsHitTestVisibleProperty, false);
+            lshadow.SetValue(UIElement.EffectProperty, Theme.CreateSoftShadow(14, 0.08, 3));
             var lbd = new FrameworkElementFactory(typeof(Border), "bd");
-            lbd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            lbd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
-            lbd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+            lbd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
             lbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(22));
             lbd.SetValue(Border.PaddingProperty, new Thickness(22, 0, 18, 0));
             var lcp = new FrameworkElementFactory(typeof(ContentPresenter));
             lcp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
             lcp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
             lbd.AppendChild(lcp);
-            launchTpl.VisualTree = lbd;
+            lgrid.AppendChild(lshadow);
+            lgrid.AppendChild(lbd);
+            launchTpl.VisualTree = lgrid;
             var lhv = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            lhv.Setters.Add(new Setter(Border.BackgroundProperty, Theme.BgCardHover, "bd"));
+            lhv.Setters.Add(new Setter(Border.BackgroundProperty, Theme.BgCardHover, "shadowBd"));
             launchTpl.Triggers.Add(lhv);
             launchPill.Template = launchTpl;
 
@@ -1265,6 +1275,25 @@ namespace ApexConnect.UI
             btnConnectSocks.Click += (s, e) => ConnectTelegramDesktopAction();
             tgBtns.Children.Add(btnConnectSocks);
 
+            var btnCopyTgUri = Theme.CreateSecondaryButton("Копировать tg://", 36);
+            btnCopyTgUri.Margin = new Thickness(0, 0, 10, 6);
+            btnCopyTgUri.Click += (s, e) =>
+            {
+                try
+                {
+                    SyncConfigFromUi();
+                    int port = _tgWs.IsRunning ? _tgWs.ListenPort : _config.TgWsPort;
+                    string uri = LauncherService.BuildTelegramMtprotoUri(port, _config.TgWsSecret);
+                    Clipboard.SetText(uri);
+                    LoggerService.Success("Ссылка MTProto скопирована в буфер обмена: " + uri);
+                }
+                catch (Exception ex)
+                {
+                    LoggerService.Warn("Не удалось скопировать ссылку Telegram: " + ex.Message);
+                }
+            };
+            tgBtns.Children.Add(btnCopyTgUri);
+
             var btnSaveTg = Theme.CreateSecondaryButton("Применить настройки TG", 36);
             btnSaveTg.Margin = new Thickness(0, 0, 10, 6);
             btnSaveTg.Click += (s, e) => ApplyAndSaveProxySettings();
@@ -1450,9 +1479,9 @@ namespace ApexConnect.UI
             var dnsBtns = new WrapPanel();
             AddActionChip(dnsBtns, "Cloudflare 1.1.1.1 (+DoH)", () => ApplyDns("1.1.1.1", "1.0.0.1"), Theme.AccentDark, true);
             AddActionChip(dnsBtns, "Google 8.8.8.8 (+DoH)", () => ApplyDns("8.8.8.8", "8.8.4.4"), Theme.AccentDark, true);
-            AddActionChip(dnsBtns, "AdGuard 94.140.14.14 (+DoH)", () => ApplyDns("94.140.14.14", "94.140.15.15"), Brushes.White, false);
-            AddActionChip(dnsBtns, "Сброс на Авто (DHCP)", () => ApplyDns(null, null), Brushes.White, false);
-            AddActionChip(dnsBtns, "Очистить кэш DNS", () => NetworkFixerService.FlushDns(), Brushes.White, false);
+            AddActionChip(dnsBtns, "AdGuard 94.140.14.14 (+DoH)", () => ApplyDns("94.140.14.14", "94.140.15.15"), Theme.BgInput, false);
+            AddActionChip(dnsBtns, "Сброс на Авто (DHCP)", () => ApplyDns(null, null), Theme.BgInput, false);
+            AddActionChip(dnsBtns, "Очистить кэш DNS", () => NetworkFixerService.FlushDns(), Theme.BgInput, false);
             dnsStack.Children.Add(dnsBtns);
             stack.Children.Add(Theme.CreateCard(dnsStack));
 
@@ -1464,11 +1493,11 @@ namespace ApexConnect.UI
 
             var hostsBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
             AddAsyncActionChip(hostsBtns, "Записать DoH IP в hosts", () => RunAdminTaskAsync(() => NetworkFixerService.PinCleanIpsToHostsAsync()), Theme.StatusGreen, true);
-            AddActionChip(hostsBtns, "Очистить hosts от EA/Respawn", () => RunAdminSync(() => NetworkFixerService.CleanHosts()), Brushes.White, false);
-            AddActionChip(hostsBtns, "Фикс SCHANNEL (=0)", () => RunAdminSync(() => NetworkFixerService.FixSchannelRegistry()), Brushes.White, false);
+            AddActionChip(hostsBtns, "Очистить hosts от EA/Respawn", () => RunAdminSync(() => NetworkFixerService.CleanHosts()), Theme.BgInput, false);
+            AddActionChip(hostsBtns, "Фикс SCHANNEL (=0)", () => RunAdminSync(() => NetworkFixerService.FixSchannelRegistry()), Theme.BgInput, false);
             AddActionChip(hostsBtns, "Починить EA Javelin", () => RepairJavelinAction(), Theme.AccentBlue, true);
-            AddActionChip(hostsBtns, "Исключения Defender для Apex", () => RunAdminSync(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null)), Brushes.White, false);
-            AddActionChip(hostsBtns, "Очистить кэш Steam/EA", () => NetworkFixerService.ClearSafeCaches(), Brushes.White, false);
+            AddActionChip(hostsBtns, "Исключения Defender для Apex", () => RunAdminSync(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null)), Theme.BgInput, false);
+            AddActionChip(hostsBtns, "Очистить кэш Steam/EA", () => NetworkFixerService.ClearSafeCaches(), Theme.BgInput, false);
             hostsStack.Children.Add(hostsBtns);
             stack.Children.Add(Theme.CreateCard(hostsStack));
 
@@ -1613,13 +1642,32 @@ namespace ApexConnect.UI
                 {
                     string path = LoggerService.GetLogFilePath();
                     if (File.Exists(path))
-                        Process.Start("notepad.exe", path);
+                    {
+                        using (Process p = Process.Start("notepad.exe", path)) { }
+                    }
                     else
+                    {
                         LoggerService.Info("Файл журнала ещё не создан на диске.");
+                    }
                 }
                 catch (Exception ex)
                 {
                     LoggerService.Warn("Не удалось открыть файл лога: " + ex.Message);
+                }
+            };
+            var openDirBtn = Theme.CreateSecondaryButton("Папка данных", 34);
+            openDirBtn.Margin = new Thickness(8, 0, 0, 0);
+            openDirBtn.Click += (s, e) =>
+            {
+                try
+                {
+                    string dir = LauncherService.GetDataDirectory();
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    using (Process p = Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = "\"" + dir + "\"", UseShellExecute = true })) { }
+                }
+                catch (Exception ex)
+                {
+                    LoggerService.Warn("Не удалось открыть папку данных: " + ex.Message);
                 }
             };
             var clearLogBtn = Theme.CreateSecondaryButton("Очистить экран", 34);
@@ -1630,6 +1678,7 @@ namespace ApexConnect.UI
             };
             bar.Children.Add(copyBtn);
             bar.Children.Add(openBtn);
+            bar.Children.Add(openDirBtn);
             bar.Children.Add(clearLogBtn);
             Grid.SetRow(bar, 1);
             grid.Children.Add(bar);
@@ -1869,12 +1918,13 @@ namespace ApexConnect.UI
             linksCard.Children.Add(new Border { Height = 1, Background = Theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 10) });
 
             var navRow = new WrapPanel();
-            AddActionChip(navRow, "Встроенный DPI (Discord / YT)", () => NavigateTo("dpi"), Brushes.White, false);
-            AddActionChip(navRow, "Telegram (1443 + CF)", () => NavigateTo("tg"), Brushes.White, false);
-            AddActionChip(navRow, "Apex Proxy, PAC и DNS", () => NavigateTo("net"), Brushes.White, false);
-            AddActionChip(navRow, "Диагностика узлов", () => NavigateTo("diag"), Brushes.White, false);
-            AddActionChip(navRow, "Журнал работы", () => NavigateTo("logs"), Brushes.White, false);
+            AddActionChip(navRow, "Встроенный DPI (Discord / YT)", () => NavigateTo("dpi"), Theme.BgInput, false);
+            AddActionChip(navRow, "Telegram (1443 + CF)", () => NavigateTo("tg"), Theme.BgInput, false);
+            AddActionChip(navRow, "Apex Proxy, PAC и DNS", () => NavigateTo("net"), Theme.BgInput, false);
+            AddActionChip(navRow, "Диагностика узлов", () => NavigateTo("diag"), Theme.BgInput, false);
+            AddActionChip(navRow, "Журнал работы", () => NavigateTo("logs"), Theme.BgInput, false);
             AddAsyncActionChip(navRow, "Проверить обновления (v" + UpdateService.CurrentVersion + ")", () => CheckForUpdatesManualAsync(), Theme.AccentBlue, true);
+            AddActionChip(navRow, "Сбросить настройки", () => ResetAllSettingsAction(), Theme.StatusRed, true);
             linksCard.Children.Add(navRow);
 
             stack.Children.Add(Theme.CreateCard(linksCard));
@@ -2812,6 +2862,53 @@ namespace ApexConnect.UI
             }
         }
 
+        private void ResetAllSettingsAction()
+        {
+            var ans = MessageBox.Show(
+                "Сбросить все настройки ApexConnect на значения по умолчанию?",
+                "Сброс настроек",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (ans != MessageBoxResult.Yes)
+                return;
+
+            string savedLogs = _txtLogConsole != null ? _txtLogConsole.Text : "";
+            _config = LauncherService.ResetConfigToDefaults();
+            if (Assembly.GetExecutingAssembly().Location.IndexOf(@"\ApexConnect\build\", StringComparison.OrdinalIgnoreCase) < 0)
+                Task.Run(() => LauncherService.ApplyWindowsAutostart(_config.AutoStartWithWindows));
+
+            _isUpdatingThemeControls = true;
+            try
+            {
+                ClearStaleThemeOverlays();
+                _pages.Clear();
+                _navButtons.Clear();
+                _baseFontSizes.Clear();
+                BuildLayout();
+                _lastQuickDpiActive = null;
+                _lastQuickPacActive = null;
+                CaptureAndApplyInitialTypography();
+                if (_txtLogConsole != null && !string.IsNullOrEmpty(savedLogs))
+                {
+                    _txtLogConsole.Text = savedLogs;
+                    _txtLogConsole.ScrollToEnd();
+                }
+            }
+            finally
+            {
+                _isUpdatingThemeControls = false;
+            }
+
+            if (_proxy.IsRunning) _proxy.Start(_config);
+            if (_tgWs.IsRunning) _tgWs.Start(_config);
+            RefreshSteamAndApexInfo();
+            RefreshAdapters();
+            RefreshConflictsList();
+            RefreshLiveStatuses();
+            UpdateWindowStateVisuals();
+            LoggerService.Success("Настройки сброшены на значения по умолчанию.");
+        }
+
         private void RestartAsAdmin()
         {
             try
@@ -2819,13 +2916,13 @@ namespace ApexConnect.UI
                 CleanupOnExit();
                 Program.ReleaseSingleInstanceMutex();
                 string exe = Process.GetCurrentProcess().MainModule.FileName;
-                Process.Start(new ProcessStartInfo
+                using (Process p = Process.Start(new ProcessStartInfo
                 {
                     FileName = exe,
                     Arguments = "--no-elevate",
                     UseShellExecute = true,
                     Verb = "runas"
-                });
+                })) { }
                 Application.Current.Shutdown();
             }
             catch (Exception ex)
@@ -3088,6 +3185,25 @@ namespace ApexConnect.UI
             // Sidebar quick toggle pills highlight (update icon/background only when state actually changes)
             UpdateQuickPillStyle(_quickDpiPillBtn, dpiUp, ref _lastQuickDpiActive);
             UpdateQuickPillStyle(_quickPacPillBtn, proxyUp, ref _lastQuickPacActive);
+
+            if (_trayIcon != null)
+            {
+                string trayText;
+                if (allCoreUp)
+                    trayText = bestPing > 0
+                        ? string.Format("ApexConnect: ВКЛ • TG {0} мс", bestPing)
+                        : "ApexConnect: ВКЛ • Все модули активны";
+                else if (_dpiPausedByApex)
+                    trayText = "ApexConnect: Пауза WinDivert (Apex Legends)";
+                else if (anyActive)
+                    trayText = "ApexConnect: Работает частично";
+                else
+                    trayText = "ApexConnect: Остановлен";
+
+                if (trayText.Length > 63) trayText = trayText.Substring(0, 63);
+                if (!string.Equals(_trayIcon.Text, trayText, StringComparison.Ordinal))
+                    _trayIcon.Text = trayText;
+            }
         }
 
         private static void UpdateQuickPillStyle(Button btn, bool active, ref bool? cachedState)
@@ -3154,6 +3270,26 @@ namespace ApexConnect.UI
             catch { }
         }
 
+        private void SetupShowWindowListener()
+        {
+            try
+            {
+                _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowWindowEventName);
+                _showWindowWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                    _showWindowEvent,
+                    (state, timedOut) =>
+                    {
+                        if (timedOut || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                            return;
+                        Dispatcher.BeginInvoke(new Action(() => ShowFromTray()));
+                    },
+                    null,
+                    -1,
+                    false);
+            }
+            catch { }
+        }
+
         private void HideToTray()
         {
             ShowInTaskbar = false;
@@ -3166,8 +3302,11 @@ namespace ApexConnect.UI
             Show();
             if (WindowState == WindowState.Minimized)
                 WindowState = WindowState.Normal;
+            bool prevTop = Topmost;
+            Topmost = true;
             Activate();
             Focus();
+            Topmost = prevTop;
         }
 
         private void OnMainWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
@@ -3225,6 +3364,24 @@ namespace ApexConnect.UI
             try { _proxy.Dispose(); } catch { }
             try { _tgWs.Dispose(); } catch { }
             try { EmbeddedZapretEngine.Stop(); } catch { }
+            try
+            {
+                if (_showWindowWaitHandle != null)
+                {
+                    _showWindowWaitHandle.Unregister(null);
+                    _showWindowWaitHandle = null;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_showWindowEvent != null)
+                {
+                    _showWindowEvent.Dispose();
+                    _showWindowEvent = null;
+                }
+            }
+            catch { }
             try { Program.ReleaseSingleInstanceMutex(); } catch { }
         }
     }

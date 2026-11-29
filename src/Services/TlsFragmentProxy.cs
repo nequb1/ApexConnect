@@ -254,6 +254,8 @@ namespace ApexConnect.Services
 
             if (_config.UseSystemPac)
                 ApplySystemPac(true);
+            else
+                CleanupOrphanedOurPac();
 
             Task.Run(() => AcceptLoopAsync(_cts.Token));
             Task.Run(() => PeriodicAlternativesRefreshLoopAsync(_cts.Token));
@@ -550,6 +552,35 @@ namespace ApexConnect.Services
             return domains;
         }
 
+        private static bool IsOurPacUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+                return false;
+            return (url.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
+                    url.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase)) &&
+                   url.IndexOf("/apex.pac", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static void CleanupOrphanedOurPac()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InternetSettingsKey, true))
+                {
+                    if (key == null) return;
+                    string existing = key.GetValue("AutoConfigURL") as string;
+                    if (IsOurPacUrl(existing))
+                    {
+                        key.DeleteValue("AutoConfigURL", false);
+                        InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+                        InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+                        LoggerService.Info("Удалён устаревший PAC-маршрут ApexConnect от прошлой сессии.");
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void ApplySystemPac(bool enable)
         {
             try
@@ -562,9 +593,17 @@ namespace ApexConnect.Services
                     {
                         if (!_pacApplied)
                         {
-                            object existing = key.GetValue("AutoConfigURL");
-                            _hasPrevAutoConfig = existing != null;
-                            _prevAutoConfigUrl = existing as string;
+                            string existing = key.GetValue("AutoConfigURL") as string;
+                            if (!string.IsNullOrEmpty(existing) && !IsOurPacUrl(existing))
+                            {
+                                _hasPrevAutoConfig = true;
+                                _prevAutoConfigUrl = existing;
+                            }
+                            else
+                            {
+                                _hasPrevAutoConfig = false;
+                                _prevAutoConfigUrl = null;
+                            }
                         }
 
                         string pacUrl = string.Format("http://127.0.0.1:{0}/apex.pac", ListenPort);

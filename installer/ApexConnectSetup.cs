@@ -138,7 +138,7 @@ namespace ApexConnectInstaller
                     else if (string.Equals(raw, "--theme=light", StringComparison.OrdinalIgnoreCase))
                         initialTheme = InstallerTheme.Light;
                     else if (raw.StartsWith("--dir=", StringComparison.OrdinalIgnoreCase))
-                        customDirArg = raw.Substring(6).Trim('"');
+                        customDirArg = raw.Substring(6).Trim('"', ' ');
                     else if (string.Equals(raw, "--verify-ui", StringComparison.OrdinalIgnoreCase))
                         verifyUiOnly = true;
                     else if (string.Equals(raw, "--silent-update", StringComparison.OrdinalIgnoreCase))
@@ -185,7 +185,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "2.0";
+        private const string AppVersion = "1.0.0";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -292,7 +292,7 @@ namespace ApexConnectInstaller
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
-            FontFamily = new FontFamily("Segoe UI");
+            FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
             RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);

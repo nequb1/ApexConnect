@@ -11,6 +11,7 @@ namespace ApexConnect
 {
     public static class Program
     {
+        internal const string ShowWindowEventName = @"Local\ApexConnect_ShowWindow_Event";
         private static Mutex _singleInstanceMutex;
 
         internal static void ReleaseSingleInstanceMutex()
@@ -54,11 +55,24 @@ namespace ApexConnect
             {
                 if (!startMinimized)
                 {
-                    MessageBox.Show(
-                        "ApexConnect уже запущен!\nПроверьте открытое окно или панель задач (чтобы не занимать повторно порты 18080 и 1443).",
-                        "ApexConnect",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
+                    bool signaled = false;
+                    try
+                    {
+                        using (EventWaitHandle showEv = EventWaitHandle.OpenExisting(ShowWindowEventName))
+                        {
+                            signaled = showEv.Set();
+                        }
+                    }
+                    catch { }
+
+                    if (!signaled)
+                    {
+                        MessageBox.Show(
+                            "ApexConnect уже запущен!\nПроверьте открытое окно или панель задач (чтобы не занимать повторно порты 18080 и 1443).",
+                            "ApexConnect",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
                 }
                 return;
             }
@@ -67,13 +81,13 @@ namespace ApexConnect
             {
                 try
                 {
-                    Process.Start(new ProcessStartInfo
+                    using (Process elevated = Process.Start(new ProcessStartInfo
                     {
                         FileName = Assembly.GetExecutingAssembly().Location,
                         Arguments = startMinimized ? "--no-elevate --minimized" : "--no-elevate",
                         UseShellExecute = true,
                         Verb = "runas"
-                    });
+                    })) { }
                     return;
                 }
                 catch

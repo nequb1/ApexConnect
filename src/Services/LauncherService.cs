@@ -75,7 +75,7 @@ namespace ApexConnect.Services
                     var serializer = new JavaScriptSerializer();
                     string json = serializer.Serialize(config);
                     string tmpPath = ConfigPath + ".tmp";
-                    File.WriteAllText(tmpPath, json);
+                    File.WriteAllText(tmpPath, json, new System.Text.UTF8Encoding(false));
                     File.Copy(tmpPath, ConfigPath, true);
                     try { File.Delete(tmpPath); } catch { }
                 }
@@ -84,6 +84,18 @@ namespace ApexConnect.Services
                     LoggerService.Warn("Не удалось сохранить настройки: " + ex.Message);
                 }
             }
+        }
+
+        public static string GetDataDirectory()
+        {
+            return ConfigDir;
+        }
+
+        public static AppConfig ResetConfigToDefaults()
+        {
+            var fresh = new AppConfig();
+            SaveConfig(fresh);
+            return fresh;
         }
 
         public static void ApplyWindowsAutostart(bool enable)
@@ -241,13 +253,45 @@ namespace ApexConnect.Services
             }
         }
 
+        public static string NormalizeMtprotoSecret(string secretHex)
+        {
+            const string defaultSecret = "e667e2a08249e263573165bad243eca0";
+            string clean = (secretHex ?? "").Trim().ToLowerInvariant();
+            string prefix = "dd";
+            if (clean.StartsWith("ee"))
+            {
+                prefix = "ee";
+                clean = clean.Substring(2);
+            }
+            else if (clean.StartsWith("dd"))
+            {
+                clean = clean.Substring(2);
+            }
+
+            bool validHex = clean.Length == 32;
+            if (validHex)
+            {
+                foreach (char ch in clean)
+                {
+                    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+                    {
+                        validHex = false;
+                        break;
+                    }
+                }
+            }
+
+            return prefix + (validHex ? clean : defaultSecret);
+        }
+
+        public static string BuildTelegramMtprotoUri(int port, string secretHex)
+        {
+            return string.Format("tg://proxy?server=127.0.0.1&port={0}&secret={1}", port, NormalizeMtprotoSecret(secretHex));
+        }
+
         public static void OpenTelegramMtprotoSetup(int port, string secretHex)
         {
-            string clean = (secretHex ?? "").Trim().ToLowerInvariant();
-            if (!clean.StartsWith("dd") && !clean.StartsWith("ee"))
-                clean = "dd" + clean;
-
-            string uri = string.Format("tg://proxy?server=127.0.0.1&port={0}&secret={1}", port, clean);
+            string uri = BuildTelegramMtprotoUri(port, secretHex);
             using (Process p = Process.Start(new ProcessStartInfo
             {
                 FileName = uri,
@@ -274,6 +318,27 @@ namespace ApexConnect.Services
             if (!Directory.Exists(discordDir))
                 return false;
 
+            string discordUpdate = Path.Combine(discordDir, "Update.exe");
+            string directExe = null;
+            try
+            {
+                string[] appDirs = Directory.GetDirectories(discordDir, "app-*");
+                Array.Sort(appDirs, StringComparer.OrdinalIgnoreCase);
+                for (int i = appDirs.Length - 1; i >= 0; i--)
+                {
+                    string candidate = Path.Combine(appDirs[i], "Discord.exe");
+                    if (File.Exists(candidate))
+                    {
+                        directExe = candidate;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(directExe) && (!useBuiltInDpiEngine || !File.Exists(discordUpdate)))
+                return false;
+
             NetworkFixerService.KillProcessesByName("Discord");
             Process[] updates = Process.GetProcessesByName("Update");
             try
@@ -298,23 +363,6 @@ namespace ApexConnect.Services
 
             EnsureDiscordSkipHostUpdate();
 
-            string directExe = null;
-            try
-            {
-                string[] appDirs = Directory.GetDirectories(discordDir, "app-*");
-                Array.Sort(appDirs, StringComparer.OrdinalIgnoreCase);
-                for (int i = appDirs.Length - 1; i >= 0; i--)
-                {
-                    string candidate = Path.Combine(appDirs[i], "Discord.exe");
-                    if (File.Exists(candidate))
-                    {
-                        directExe = candidate;
-                        break;
-                    }
-                }
-            }
-            catch { }
-
             if (useBuiltInDpiEngine)
             {
                 if (!string.IsNullOrEmpty(directExe))
@@ -330,7 +378,6 @@ namespace ApexConnect.Services
                     return true;
                 }
 
-                string discordUpdate = Path.Combine(discordDir, "Update.exe");
                 if (File.Exists(discordUpdate))
                 {
                     using (Process p = Process.Start(new ProcessStartInfo
