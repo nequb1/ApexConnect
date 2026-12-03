@@ -377,17 +377,35 @@ namespace ApexConnect.Services
 
         public static void AddDefenderExclusion(string apexDir)
         {
-            if (string.IsNullOrEmpty(apexDir) || !Directory.Exists(apexDir))
-                throw new DirectoryNotFoundException("Папка Apex Legends не найдена.");
+            var paths = new List<string>();
+            if (!string.IsNullOrEmpty(apexDir) && Directory.Exists(apexDir))
+                paths.Add(apexDir);
 
-            string escaped = apexDir.Replace("'", "''");
             string acDir = @"C:\Program Files\EA\AC";
-            string psCmd = string.Format("Add-MpPreference -ExclusionPath '{0}'", escaped);
             if (Directory.Exists(acDir))
-                psCmd += string.Format("; Add-MpPreference -ExclusionPath '{0}'", acDir);
+                paths.Add(acDir);
 
-            RunCommand("powershell.exe", string.Format("-NoProfile -ExecutionPolicy Bypass -Command \"{0}\"", psCmd));
-            LoggerService.Success("Папки Apex Legends и EA Javelin добавлены в исключения Защитника Windows.");
+            string selfDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
+            if (!string.IsNullOrEmpty(selfDir) && Directory.Exists(selfDir))
+                paths.Add(selfDir);
+
+            string dataDir = LauncherService.GetDataDirectory();
+            if (!string.IsNullOrEmpty(dataDir))
+            {
+                if (!Directory.Exists(dataDir))
+                    Directory.CreateDirectory(dataDir);
+                paths.Add(dataDir);
+            }
+
+            if (paths.Count == 0)
+                throw new DirectoryNotFoundException("Не найдены папки для добавления в исключения.");
+
+            var cmds = new List<string>(paths.Count);
+            foreach (string path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+                cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", path.Replace("'", "''")));
+
+            RunCommand("powershell.exe", string.Format("-NoProfile -ExecutionPolicy Bypass -Command \"{0}\"", string.Join("; ", cmds)));
+            LoggerService.Success("Папки ApexConnect, движка и Apex Legends добавлены в исключения Защитника Windows.");
         }
 
         public static int ClearSafeCaches()

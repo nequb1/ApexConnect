@@ -17,6 +17,15 @@ using System.Windows.Shapes;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
 
+[assembly: AssemblyTitle("ApexConnect Setup")]
+[assembly: AssemblyDescription("Установщик и деинсталлятор ApexConnect")]
+[assembly: AssemblyCompany("ApexConnect")]
+[assembly: AssemblyProduct("ApexConnect")]
+[assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0.0")]
+
 namespace ApexConnectInstaller
 {
     public enum InstallerTheme
@@ -237,6 +246,7 @@ namespace ApexConnectInstaller
         private CheckBox _chkDesktopShortcut;
         private CheckBox _chkStartMenuShortcut;
         private CheckBox _chkAutoStart;
+        private CheckBox _chkDefenderExclusion;
 
         // Step 3 controls (Progress)
         private TextBlock _txtProgressTitle;
@@ -261,6 +271,7 @@ namespace ApexConnectInstaller
         private bool _optDesktopShortcut = true;
         private bool _optStartMenuShortcut = true;
         private bool _optAutoStart = true;
+        private bool _optDefenderExclusion = true;
         private bool _optLaunchAfter = true;
         private bool _optRemoveUserData = false;
         private string _customPathMachine = @"C:\Program Files\ApexConnect";
@@ -700,11 +711,13 @@ namespace ApexConnectInstaller
             _chkDesktopShortcut = CreateOptionCheckBox("Создать ярлык на Рабочем столе", _optDesktopShortcut, v => _optDesktopShortcut = v);
             _chkStartMenuShortcut = CreateOptionCheckBox("Добавить в меню «Пуск» и список программ Windows", _optStartMenuShortcut, v => _optStartMenuShortcut = v);
             _chkAutoStart = CreateOptionCheckBox("Включить автозапуск при входе в Windows", _optAutoStart, v => _optAutoStart = v);
+            _chkDefenderExclusion = CreateOptionCheckBox("Добавить папку ApexConnect в исключения Защитника Windows", _optDefenderExclusion, v => _optDefenderExclusion = v);
 
             optStack.Children.Add(_chkRunAsAdmin);
             optStack.Children.Add(_chkDesktopShortcut);
             optStack.Children.Add(_chkStartMenuShortcut);
             optStack.Children.Add(_chkAutoStart);
+            optStack.Children.Add(_chkDefenderExclusion);
             optCard.Child = optStack;
             stack.Children.Add(optCard);
 
@@ -1432,6 +1445,11 @@ namespace ApexConnectInstaller
 
                     SetProgress(97, "Настройка автозапуска...", "→ Конфигурация автозапуска Windows...");
                     ConfigureAutostart(targetExe, _optAutoStart);
+                    if (_optDefenderExclusion && IsAdministrator())
+                    {
+                        TryAddDefenderExclusions(targetDir);
+                        SetProgress(99, "Исключения Защитника Windows...", "✓ Папки ApexConnect добавлены в исключения Защитника Windows");
+                    }
                     SetProgress(100, "Установка завершена!", "✓ Готово к работе!");
                 });
 
@@ -1737,6 +1755,34 @@ namespace ApexConnectInstaller
                     {
                         if (runKey != null) runKey.DeleteValue(AppName, false);
                     }
+                }
+            }
+            catch { }
+        }
+
+        private static void TryAddDefenderExclusions(string installDir)
+        {
+            try
+            {
+                string dataDir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    AppName);
+                var cmds = new List<string>();
+                if (!string.IsNullOrWhiteSpace(installDir) && Directory.Exists(installDir))
+                    cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", installDir.Replace("'", "''")));
+                if (Directory.Exists(dataDir))
+                    cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", dataDir.Replace("'", "''")));
+                if (cmds.Count == 0) return;
+
+                using (var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -Command \"{0}\"", string.Join("; ", cmds)),
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }))
+                {
+                    if (p != null) p.WaitForExit(8000);
                 }
             }
             catch { }

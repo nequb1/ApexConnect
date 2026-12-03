@@ -1498,7 +1498,7 @@ namespace ApexConnect.UI
             AddActionChip(hostsBtns, "Очистить hosts от EA/Respawn", () => RunAdminSync(() => NetworkFixerService.CleanHosts()), Theme.BgInput, false);
             AddActionChip(hostsBtns, "Фикс SCHANNEL (=0)", () => RunAdminSync(() => NetworkFixerService.FixSchannelRegistry()), Theme.BgInput, false);
             AddActionChip(hostsBtns, "Починить EA Javelin", () => RepairJavelinAction(), Theme.AccentBlue, true);
-            AddActionChip(hostsBtns, "Исключения Defender для Apex", () => RunAdminSync(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null)), Theme.BgInput, false);
+            AddActionChip(hostsBtns, "Исключения Defender (Apex + ApexConnect)", () => RunAdminSync(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null)), Theme.BgInput, false);
             AddActionChip(hostsBtns, "Очистить кэш Steam/EA", () => NetworkFixerService.ClearSafeCaches(), Theme.BgInput, false);
             hostsStack.Children.Add(hostsBtns);
             stack.Children.Add(Theme.CreateCard(hostsStack));
