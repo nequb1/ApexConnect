@@ -661,6 +661,7 @@ namespace ApexConnect.UI
                         try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
                         catch (Exception ex) { LoggerService.Warn(ex.Message); }
                     }
+                    _proxy.RefreshPacIfRunning(_config);
                     RefreshConflictsList();
                     RefreshLiveStatuses();
                 });
@@ -1160,6 +1161,7 @@ namespace ApexConnect.UI
             {
                 _dpiPausedByApex = false;
                 EmbeddedZapretEngine.Stop();
+                _proxy.RefreshPacIfRunning(_config);
                 RefreshConflictsList();
                 RefreshLiveStatuses();
             };
@@ -2512,6 +2514,7 @@ namespace ApexConnect.UI
                 LauncherService.SaveConfig(_config);
                 _dpiPausedByApex = false;
                 EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset);
+                _proxy.RefreshPacIfRunning(_config);
                 RefreshConflictsList();
                 RefreshLiveStatuses();
             }
@@ -3023,7 +3026,7 @@ namespace ApexConnect.UI
                     {
                         EmbeddedZapretEngine.Stop();
                         LoggerService.Warn("Обнаружен запуск Apex Legends — встроенный WinDivert-движок выгружен для EA Javelin.");
-                        Dispatcher.BeginInvoke(new Action(() => { RefreshConflictsList(); RefreshLiveStatuses(); }));
+                        Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
                     }
                     catch { }
                     finally { Interlocked.Exchange(ref _dpiToggleBusy, 0); }
@@ -3039,7 +3042,7 @@ namespace ApexConnect.UI
                     {
                         EmbeddedZapretEngine.Start(presetToResume);
                         LoggerService.Success("Apex Legends закрыт — встроенный DPI-движок для Discord/YouTube восстановлен.");
-                        Dispatcher.BeginInvoke(new Action(() => { RefreshConflictsList(); RefreshLiveStatuses(); }));
+                        Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
                     }
                     catch { }
                     finally { Interlocked.Exchange(ref _dpiToggleBusy, 0); }

@@ -121,7 +121,6 @@ namespace ApexConnect.Services
         private string _lastActiveRoute = "User-Mode DPI (локально)";
         private int _hasPreferredStrategy;
         private DpiStrategy _preferredStrategy = DpiStrategy.ZapretMultiSplit;
-        private int _youtubePreferOob;
 
         public bool IsRunning { get; private set; }
         public int ListenPort { get; private set; }
@@ -544,11 +543,15 @@ namespace ApexConnect.Services
         private List<string> GetPacDomains()
         {
             var domains = new List<string>();
+            bool offloadedToWinws = EmbeddedZapretEngine.IsRunning() && !_config.UseUpstreamProxy;
             if (_config.EnableApex) domains.AddRange(ApexDomains);
-            if (_config.EnableYouTube) domains.AddRange(YouTubeDomains);
-            if (_config.EnableDiscord) domains.AddRange(DiscordDomains);
+            if (!offloadedToWinws)
+            {
+                if (_config.EnableYouTube) domains.AddRange(YouTubeDomains);
+                if (_config.EnableDiscord) domains.AddRange(DiscordDomains);
+                if (_config.EnablePopularSites) domains.AddRange(PopularSitesDomains);
+            }
             if (_config.EnableTelegram) domains.AddRange(TelegramDomains);
-            if (_config.EnablePopularSites) domains.AddRange(PopularSitesDomains);
             return domains;
         }
 
@@ -1023,21 +1026,19 @@ namespace ApexConnect.Services
 
             // 3. Try local DPI strategies across resolved IP addresses (try globally winning strategy first!)
             bool isDirectFirst = IsDirectFirstHost(host);
-            bool isYouTubeHost = !isDirectFirst && IsYouTubeRelatedHost(host);
             if (workingRemote == null && candidateIps.Count > 0)
             {
                 var strategyList = new List<DpiStrategy>();
                 if (isTls)
                 {
                     bool zapretUp = EmbeddedZapretEngine.IsRunning();
-                    if (isDirectFirst || (zapretUp && (!isYouTubeHost || Volatile.Read(ref _youtubePreferOob) == 0)))
+                    if (isDirectFirst || zapretUp)
                         strategyList.Add(DpiStrategy.Direct);
 
                     if (!isDirectFirst)
                     {
                         if (Volatile.Read(ref _hasPreferredStrategy) == 1 && !strategyList.Contains(_preferredStrategy))
                             strategyList.Add(_preferredStrategy);
-                        // OobSniSplit breaks stateful TSPU SNI inspection in User-Mode (~100ms) across YouTube/Discord/X/SoundCloud/NNM-Club
                         if (!strategyList.Contains(DpiStrategy.OobSniSplit))
                             strategyList.Add(DpiStrategy.OobSniSplit);
                     }
@@ -1103,8 +1104,6 @@ namespace ApexConnect.Services
                                 Interlocked.Increment(ref _fragmentedHandshakes);
                                 _preferredStrategy = strat;
                                 Volatile.Write(ref _hasPreferredStrategy, 1);
-                                if (isYouTubeHost)
-                                    Volatile.Write(ref _youtubePreferOob, 1);
                             }
 
                             _lastActiveRoute = string.Format("{0} ({1})", strat, ip);
@@ -1380,19 +1379,6 @@ namespace ApexConnect.Services
                    host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsYouTubeRelatedHost(string host)
-        {
-            return IsHostOrSubdomain(host, "googlevideo.com") ||
-                   IsHostOrSubdomain(host, "youtube.com") ||
-                   IsHostOrSubdomain(host, "youtu.be") ||
-                   IsHostOrSubdomain(host, "ytimg.com") ||
-                   IsHostOrSubdomain(host, "ggpht.com") ||
-                   IsHostOrSubdomain(host, "youtubei.googleapis.com") ||
-                   IsHostOrSubdomain(host, "youtube.googleapis.com") ||
-                   IsHostOrSubdomain(host, "jnn-pa.googleapis.com") ||
-                   IsHostOrSubdomain(host, "youtube-nocookie.com");
-        }
-
         private static bool IsDirectFirstHost(string host)
         {
             return IsHostOrSubdomain(host, "ea.com") ||
@@ -1430,11 +1416,11 @@ namespace ApexConnect.Services
 
             if (ips.Count == 0)
             {
-                if (IsDirectFirstHost(host) || IsHostOrSubdomain(host, "googlevideo.com"))
+                if (IsDirectFirstHost(host) || IsHostOrSubdomain(host, "googlevideo.com") || IsHostOrSubdomain(host, "ytimg.com"))
                 {
-                    // Prefer System GeoDNS first for game/EA/CDN/GGC video endpoints so local high-speed peering caches come before remote DoH nodes
+                    // Prefer System GeoDNS first for game/EA/GGC video & ytimg endpoints so local high-speed ISP caches are used without DoH latency
                     await AppendSystemIpv4Async(ips, host).ConfigureAwait(false);
-                    if (_config.UseDohInProxy)
+                    if (ips.Count == 0 && _config.UseDohInProxy)
                     {
                         var dohIps = await DohResolver.ResolveAsync(host, ct).ConfigureAwait(false);
                         foreach (var ip in dohIps)

@@ -403,23 +403,33 @@ namespace ApexConnect.Services
 
         private static async Task<bool> ProbeSingleUrlAsync(HttpClient http, string url, CancellationToken ct)
         {
-            try
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                try
                 {
-                    // Force a fresh connection per probe so preset-switching never gets false positives from pooled keep-alive sockets
-                    req.Headers.ConnectionClose = true;
-                    using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    using (var req = new HttpRequestMessage(HttpMethod.Head, url))
                     {
-                        int code = (int)resp.StatusCode;
-                        return code >= 200 && code < 500;
+                        // Force a fresh connection per probe so preset-switching never gets false positives from pooled keep-alive sockets
+                        req.Headers.ConnectionClose = true;
+                        using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                        {
+                            int code = (int)resp.StatusCode;
+                            if (code >= 200 && code < 500)
+                                return true;
+                        }
                     }
                 }
+                catch
+                {
+                    if (ct.IsCancellationRequested)
+                        return false;
+                }
+                if (attempt == 0)
+                {
+                    try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return false; }
+                }
             }
-            catch
-            {
-                return false;
-            }
+            return false;
         }
 
         public static async Task<PresetAutoSearchResult> AutoFindWorkingPresetAsync(
@@ -467,7 +477,7 @@ namespace ApexConnect.Services
                 }
 
                 // Wait for WinDivert filter initialization
-                await Task.Delay(800, ct).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
                 DpiProbeScore sc = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
 
                 LoggerService.Info(string.Format(
