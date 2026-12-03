@@ -1180,7 +1180,7 @@ namespace ApexConnect.UI
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически менять обход Zapret при сбое Discord/YouTube", _config.AutoSwitchDpiPreset);
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
             _chkAutoResumeDpi = Theme.CreateCheckBox("Автовключение DPI-движка обратно после выхода из Apex Legends", _config.AutoResumeZapretAfterApex);
-            _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) в Chrome/Edge — убирает буферизацию YouTube на крутилке", _config.DisableBrowserQuic);
+            _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) и Kyber TLS в Chrome/Edge — убирает крутилку YouTube", _config.DisableBrowserQuic);
             _chkDisableQuic.Click += (s, e) =>
             {
                 bool on = _chkDisableQuic.IsChecked == true;
@@ -1193,8 +1193,8 @@ namespace ApexConnect.UI
                 }
                 NetworkFixerService.ApplyBrowserQuicPolicy(on);
                 LoggerService.Info(on
-                    ? "QUIC (HTTP/3) отключён для Chrome/Edge (перезапустите браузер для применения)."
-                    : "QUIC (HTTP/3) возвращён к стандартным настройкам браузера.");
+                    ? "QUIC (HTTP/3) и Kyber TLS отключены для Chrome/Edge (перезапустите браузер для применения)."
+                    : "QUIC (HTTP/3) и Kyber TLS возвращены к стандартным настройкам браузера.");
             };
             dpiStack.Children.Add(_chkAutoSwitchDpi);
             dpiStack.Children.Add(_chkAutoPauseDpi);

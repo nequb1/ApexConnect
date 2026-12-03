@@ -172,7 +172,7 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 6;
+            ConfigVersion = 7;
         }
 
         public int ConfigVersion { get; set; }

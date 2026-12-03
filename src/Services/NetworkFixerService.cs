@@ -383,7 +383,10 @@ namespace ApexConnect.Services
                             using (var key = hive.CreateSubKey(path))
                             {
                                 if (key != null)
+                                {
                                     key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
+                                    key.SetValue("PostQuantumKeyAgreementEnabled", 0, RegistryValueKind.DWord);
+                                }
                             }
                         }
                         else
@@ -391,7 +394,10 @@ namespace ApexConnect.Services
                             using (var key = hive.OpenSubKey(path, true))
                             {
                                 if (key != null)
+                                {
                                     key.DeleteValue("QuicAllowed", false);
+                                    key.DeleteValue("PostQuantumKeyAgreementEnabled", false);
+                                }
                             }
                         }
                     }
