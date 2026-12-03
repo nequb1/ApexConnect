@@ -1925,7 +1925,7 @@ namespace ApexConnect.UI
             AddActionChip(navRow, "Apex Proxy, PAC и DNS", () => NavigateTo("net"), Theme.BgInput, false);
             AddActionChip(navRow, "Диагностика узлов", () => NavigateTo("diag"), Theme.BgInput, false);
             AddActionChip(navRow, "Журнал работы", () => NavigateTo("logs"), Theme.BgInput, false);
-            AddAsyncActionChip(navRow, "Проверить обновления (v" + UpdateService.CurrentVersion + ")", () => CheckForUpdatesManualAsync(), Theme.AccentBlue, true);
+            AddAsyncActionChip(navRow, "Проверить обновления (v" + UpdateService.DisplayVersion + ")", () => CheckForUpdatesManualAsync(), Theme.AccentBlue, true);
             AddActionChip(navRow, "Сбросить настройки", () => ResetAllSettingsAction(), Theme.StatusRed, true);
             linksCard.Children.Add(navRow);
 
@@ -2146,18 +2146,20 @@ namespace ApexConnect.UI
                     Task.Run(() => { try { NetworkFixerService.FlushDns(); } catch { } });
                 }
 
-                if (_config.EnableUserModeDpiProxy && !_proxy.IsRunning)
-                    _proxy.Start(_config);
-
-                if (_config.EnableTgWsProxy && !_tgWs.IsRunning)
-                    _tgWs.Start(_config);
-
                 bool blockDpiByApex = _config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning();
                 if (!blockDpiByApex && _config.EnableBuiltInDpiEngine && !EmbeddedZapretEngine.IsRunning())
                 {
                     try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
                     catch (Exception dex) { LoggerService.Warn("Запуск встроенного DPI-движка: " + dex.Message); }
                 }
+
+                if (_config.EnableUserModeDpiProxy && !_proxy.IsRunning)
+                    _proxy.Start(_config);
+                else
+                    _proxy.RefreshPacIfRunning(_config);
+
+                if (_config.EnableTgWsProxy && !_tgWs.IsRunning)
+                    _tgWs.Start(_config);
 
                 if (!blockDpiByApex && _config.EnableBuiltInDpiEngine && _config.AutoSwitchDpiPreset && NetworkFixerService.IsAdministrator())
                 {
@@ -2208,7 +2210,7 @@ namespace ApexConnect.UI
             }
             if (!res.HasUpdate)
             {
-                MessageBox.Show(string.Format("У вас уже установлена последняя версия ({0}).", UpdateService.CurrentVersion), "Обновление ApexConnect", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(string.Format("У вас уже установлена последняя версия (v{0}).", UpdateService.DisplayVersion), "Обновление ApexConnect", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             _pendingUpdate = res;
@@ -2229,7 +2231,7 @@ namespace ApexConnect.UI
                 : ("\n\nЧто нового:\n" + _pendingUpdate.ReleaseNotes.Trim());
             var ans = MessageBox.Show(
                 string.Format("Доступна новая версия ApexConnect v{0} (сейчас v{1}).\nСкачать и установить обновление прямо сейчас?{2}",
-                    _pendingUpdate.LatestVersion, UpdateService.CurrentVersion, notes),
+                    _pendingUpdate.LatestVersion, UpdateService.DisplayVersion, notes),
                 "Обновление ApexConnect",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);

@@ -60,7 +60,7 @@ namespace ApexConnect.Services
                 Timeout = TimeSpan.FromMilliseconds(1500)
             };
             Http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/dns-json");
-            Http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "ApexConnect/1.0");
+            Http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "ApexConnect/2.0");
         }
 
         public static async Task<List<IPAddress>> ResolveWithSystemFallbackAsync(string hostname, CancellationToken ct = default(CancellationToken))
