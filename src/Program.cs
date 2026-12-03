@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Net;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows;
 using ApexConnect.Services;
@@ -13,6 +15,26 @@ namespace ApexConnect
     {
         internal const string ShowWindowEventName = @"Local\ApexConnect_ShowWindow_Event";
         private static Mutex _singleInstanceMutex;
+
+        internal static EventWaitHandleSecurity CreateEveryoneEventSecurity()
+        {
+            var sec = new EventWaitHandleSecurity();
+            sec.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                EventWaitHandleRights.FullControl,
+                AccessControlType.Allow));
+            return sec;
+        }
+
+        private static MutexSecurity CreateEveryoneMutexSecurity()
+        {
+            var sec = new MutexSecurity();
+            sec.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                MutexRights.FullControl,
+                AccessControlType.Allow));
+            return sec;
+        }
 
         internal static void ReleaseSingleInstanceMutex()
         {
@@ -34,7 +56,7 @@ namespace ApexConnect
 
             const string mutexName = @"Local\ApexConnect_SingleInstance_Mutex";
             bool alreadyRunning = false;
-            int waitAttempts = noElevate ? 15 : 1;
+            int waitAttempts = noElevate ? 25 : 2;
             for (int i = 0; i < waitAttempts; i++)
             {
                 alreadyRunning = false;
@@ -44,6 +66,15 @@ namespace ApexConnect
                     {
                         alreadyRunning = true;
                     }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Mutex exists and is owned by an elevated/admin instance
+                    alreadyRunning = true;
+                }
+                catch (WaitHandleCannotBeOpenedException)
+                {
+                    alreadyRunning = false;
                 }
                 catch { }
                 if (!alreadyRunning || i + 1 >= waitAttempts)
@@ -97,7 +128,14 @@ namespace ApexConnect
             }
 
             bool createdNew;
-            _singleInstanceMutex = new Mutex(true, mutexName, out createdNew);
+            try
+            {
+                _singleInstanceMutex = new Mutex(true, mutexName, out createdNew, CreateEveryoneMutexSecurity());
+            }
+            catch
+            {
+                _singleInstanceMutex = new Mutex(true, mutexName, out createdNew);
+            }
             if (!createdNew)
             {
                 MessageBox.Show(

@@ -188,7 +188,17 @@ namespace ApexConnect.Services
                 if (File.Exists(googleList))
                 {
                     string gExisting = File.ReadAllText(googleList, Encoding.UTF8);
-                    string[] gReq = { "googlevideo.com", "redirector.googlevideo.com", "youtubei.googleapis.com", "youtube.googleapis.com", "jnn-pa.googleapis.com" };
+                    string[] gReq =
+                    {
+                        "googlevideo.com",
+                        "redirector.googlevideo.com",
+                        "youtubei.googleapis.com",
+                        "youtube.googleapis.com",
+                        "jnn-pa.googleapis.com",
+                        "ggpht.com",
+                        "googleusercontent.com",
+                        "gstatic.com"
+                    };
                     var gMissing = new List<string>();
                     foreach (string d in gReq)
                     {
@@ -276,11 +286,34 @@ namespace ApexConnect.Services
             }
 
             if (!string.IsNullOrEmpty(template))
-                return template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
+            {
+                string resolved = template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
+                // Ensure YouTube / googlevideo QUIC (UDP 443 / filter-l7=quic) is covered by winws instead of being skipped when ipset-all.txt is empty
+                string googleHostArg = "--hostlist=\"" + lists + "list-google.txt\"";
+                string[] quicTargets =
+                {
+                    "--filter-udp=443 --hostlist=\"" + lists + "list-general.txt\"",
+                    "--filter-l7=quic --hostlist=\"" + lists + "list-general.txt\""
+                };
+                foreach (string quicTarget in quicTargets)
+                {
+                    int qIdx = resolved.IndexOf(quicTarget, StringComparison.OrdinalIgnoreCase);
+                    if (qIdx >= 0)
+                    {
+                        int nextNew = resolved.IndexOf("--new", qIdx, StringComparison.OrdinalIgnoreCase);
+                        string quicBlock = nextNew > qIdx ? resolved.Substring(qIdx, nextNew - qIdx) : resolved.Substring(qIdx);
+                        if (quicBlock.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            resolved = resolved.Substring(0, qIdx) + quicTarget + " " + googleHostArg + resolved.Substring(qIdx + quicTarget.Length);
+                        }
+                    }
+                }
+                return resolved;
+            }
 
             return string.Format(
                 "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
+                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist=\"{0}list-google.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
                 "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{1}quic_initial_www_google_com.bin\" --new " +
                 "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
                 "--filter-tcp=80,443,8443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
@@ -393,12 +426,47 @@ namespace ApexConnect.Services
             Task<bool> tYtWeb = ProbeSingleUrlAsync(DirectProbeHttp, "https://www.youtube.com/generate_204", ct);
             Task<bool> tYtApi = ProbeSingleUrlAsync(DirectProbeHttp, "https://youtubei.googleapis.com/generate_204", ct);
             Task<bool> tYtVideo = ProbeSingleUrlAsync(DirectProbeHttp, "https://redirector.googlevideo.com/generate_204", ct);
+            Task<bool> tYtMedia = ProbeBodyDownloadAsync(DirectProbeHttp, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", 10000, ct);
 
-            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo).ConfigureAwait(false);
+            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtMedia).ConfigureAwait(false);
             score.DiscordApiOk = tDiscordApi.Result;
             score.DiscordGatewayOk = tDiscordGw.Result;
-            score.YouTubeOk = tYtWeb.Result && tYtApi.Result && tYtVideo.Result;
+            score.YouTubeOk = tYtWeb.Result && tYtApi.Result && tYtVideo.Result && tYtMedia.Result;
             return score;
+        }
+
+        private static async Task<bool> ProbeBodyDownloadAsync(HttpClient http, string url, int minBytes, CancellationToken ct)
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                    {
+                        req.Headers.ConnectionClose = true;
+                        using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
+                        {
+                            int code = (int)resp.StatusCode;
+                            if (code >= 200 && code < 400)
+                            {
+                                byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                if (data != null && data.Length >= minBytes)
+                                    return true;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    if (ct.IsCancellationRequested)
+                        return false;
+                }
+                if (attempt == 0)
+                {
+                    try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return false; }
+                }
+            }
+            return false;
         }
 
         private static async Task<bool> ProbeSingleUrlAsync(HttpClient http, string url, CancellationToken ct)

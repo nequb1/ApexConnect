@@ -2569,13 +2569,20 @@ namespace ApexConnect.UI
 
         private async Task RunStartupDpiVerifyAndAutoSwitchAsync()
         {
-            await Task.Delay(1500).ConfigureAwait(false);
+            await Task.Delay(2500).ConfigureAwait(false);
             if (_isSearchingPreset || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()) || !EmbeddedZapretEngine.IsRunning())
                 return;
 
             try
             {
                 DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
+                if (!sc.AllDiscordOk || !sc.YouTubeOk)
+                {
+                    await Task.Delay(600).ConfigureAwait(false);
+                    if (_isSearchingPreset || !EmbeddedZapretEngine.IsRunning())
+                        return;
+                    sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
+                }
                 if (!sc.AllDiscordOk || !sc.YouTubeOk)
                 {
                     LoggerService.Warn(string.Format(
@@ -3279,7 +3286,20 @@ namespace ApexConnect.UI
         {
             try
             {
-                _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowWindowEventName);
+                bool createdNew;
+                try
+                {
+                    _showWindowEvent = new EventWaitHandle(
+                        false,
+                        EventResetMode.AutoReset,
+                        Program.ShowWindowEventName,
+                        out createdNew,
+                        Program.CreateEveryoneEventSecurity());
+                }
+                catch
+                {
+                    _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowWindowEventName);
+                }
                 _showWindowWaitHandle = ThreadPool.RegisterWaitForSingleObject(
                     _showWindowEvent,
                     (state, timedOut) =>
