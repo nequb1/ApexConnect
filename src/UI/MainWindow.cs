@@ -94,6 +94,7 @@ namespace ApexConnect.UI
         private CheckBox _chkAutoSwitchDpi;
         private CheckBox _chkAutoPauseDpi;
         private CheckBox _chkAutoResumeDpi;
+        private CheckBox _chkDisableQuic;
         private Button _btnAutoFindDpi;
         private volatile bool _isSearchingPreset;
         private int _watchdogTickCounter;
@@ -1147,7 +1148,7 @@ namespace ApexConnect.UI
             btnApplyPreset.Margin = new Thickness(0, 0, 8, 0);
             btnApplyPreset.Click += (s, e) => RestartBuiltInDpiAction();
 
-            _btnAutoFindDpi = Theme.CreateButton("Автоподбор (22)", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 34, 12.5);
+            _btnAutoFindDpi = Theme.CreateButton(string.Format("Автоподбор ({0})", EmbeddedZapretEngine.BuiltInPresets.Length), Theme.StatusGreen, Theme.BrushFromHex("#059669"), 34, 12.5);
             _btnAutoFindDpi.Margin = new Thickness(0, 0, 8, 0);
             _btnAutoFindDpi.Click += async (s, e) => await RunAutoSearchDpiAsync(false);
             if (_isSearchingPreset)
@@ -1179,9 +1180,26 @@ namespace ApexConnect.UI
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически менять обход Zapret при сбое Discord/YouTube", _config.AutoSwitchDpiPreset);
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
             _chkAutoResumeDpi = Theme.CreateCheckBox("Автовключение DPI-движка обратно после выхода из Apex Legends", _config.AutoResumeZapretAfterApex);
+            _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) в Chrome/Edge — убирает буферизацию YouTube на крутилке", _config.DisableBrowserQuic);
+            _chkDisableQuic.Click += (s, e) =>
+            {
+                bool on = _chkDisableQuic.IsChecked == true;
+                _config.DisableBrowserQuic = on;
+                LauncherService.SaveConfig(_config);
+                if (!NetworkFixerService.IsAdministrator())
+                {
+                    RunAdminSync(() => { });
+                    return;
+                }
+                NetworkFixerService.ApplyBrowserQuicPolicy(on);
+                LoggerService.Info(on
+                    ? "QUIC (HTTP/3) отключён для Chrome/Edge (перезапустите браузер для применения)."
+                    : "QUIC (HTTP/3) возвращён к стандартным настройкам браузера.");
+            };
             dpiStack.Children.Add(_chkAutoSwitchDpi);
             dpiStack.Children.Add(_chkAutoPauseDpi);
             dpiStack.Children.Add(_chkAutoResumeDpi);
+            dpiStack.Children.Add(_chkDisableQuic);
 
             var discordBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
             var btnDiscordDirect = Theme.CreateButton("Перезапустить Discord (через встроенный движок)", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 36, 12.5);
@@ -2139,6 +2157,7 @@ namespace ApexConnect.UI
                     Task.Run(() => LauncherService.ApplyWindowsAutostart(true));
 
                 LauncherService.EnsureDiscordSkipHostUpdate();
+                NetworkFixerService.ApplyBrowserQuicPolicy(_config.DisableBrowserQuic);
 
                 if (NetworkFixerService.IsAdministrator())
                 {
@@ -2687,7 +2706,7 @@ namespace ApexConnect.UI
             {
                 _isSearchingPreset = false;
                 _btnAutoFindDpi.IsEnabled = true;
-                _btnAutoFindDpi.Content = "Автоподбор (22)";
+                _btnAutoFindDpi.Content = string.Format("Автоподбор ({0})", EmbeddedZapretEngine.BuiltInPresets.Length);
             }
         }
 
@@ -2975,6 +2994,8 @@ namespace ApexConnect.UI
             _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true;
             _config.AutoPauseZapretForApex = _chkAutoPauseDpi.IsChecked == true;
             _config.AutoResumeZapretAfterApex = _chkAutoResumeDpi.IsChecked == true;
+            if (_chkDisableQuic != null)
+                _config.DisableBrowserQuic = _chkDisableQuic.IsChecked == true;
 
             _config.UseUpstreamProxy = _chkUpstream.IsChecked == true;
             _config.UpstreamType = (_cmbUpstreamType.SelectedItem as string) ?? "SOCKS5";
@@ -3061,7 +3082,7 @@ namespace ApexConnect.UI
             if ((!apexUp || !_config.AutoPauseZapretForApex) && dpiUp && _config.AutoSwitchDpiPreset && !_isSearchingPreset && NetworkFixerService.IsAdministrator())
             {
                 _watchdogTickCounter++;
-                if (_watchdogTickCounter >= 25 && Interlocked.CompareExchange(ref _watchdogBusy, 1, 0) == 0) // ~30 seconds
+                if (_watchdogTickCounter >= 50 && Interlocked.CompareExchange(ref _watchdogBusy, 1, 0) == 0) // ~60 seconds
                 {
                     _watchdogTickCounter = 0;
                     Task.Run(async () =>
@@ -3069,17 +3090,17 @@ namespace ApexConnect.UI
                         try
                         {
                             DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
-                            if (sc.AllDiscordOk)
+                            if (sc.AllDiscordOk && sc.YouTubeOk)
                             {
                                 _consecutiveDpiFails = 0;
                             }
                             else
                             {
                                 _consecutiveDpiFails++;
-                                if (_consecutiveDpiFails >= 3)
+                                if (_consecutiveDpiFails >= 4)
                                 {
                                     _consecutiveDpiFails = 0;
-                                    LoggerService.Warn("Мониторинг: Discord перестал отвечать — автоматически меняю обход Zapret...");
+                                    LoggerService.Warn("Мониторинг: устойчивый сбой Discord/YouTube — автоматически подбираю рабочий обход Zapret...");
                                     Task autoTask = await Dispatcher.InvokeAsync(() => RunAutoSearchDpiAsync(false));
                                     await autoTask.ConfigureAwait(false);
                                 }

@@ -361,6 +361,45 @@ namespace ApexConnect.Services
             catch { }
         }
 
+        public static void ApplyBrowserQuicPolicy(bool disableQuic)
+        {
+            if (!IsAdministrator())
+                return;
+
+            RegistryKey[] hives = { Registry.LocalMachine, Registry.CurrentUser };
+            string[] policyPaths =
+            {
+                @"SOFTWARE\Policies\Google\Chrome",
+                @"SOFTWARE\Policies\Microsoft\Edge"
+            };
+            foreach (RegistryKey hive in hives)
+            {
+                foreach (string path in policyPaths)
+                {
+                    try
+                    {
+                        if (disableQuic)
+                        {
+                            using (var key = hive.CreateSubKey(path))
+                            {
+                                if (key != null)
+                                    key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
+                            }
+                        }
+                        else
+                        {
+                            using (var key = hive.OpenSubKey(path, true))
+                            {
+                                if (key != null)
+                                    key.DeleteValue("QuicAllowed", false);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
         public static void LaunchJavelinRepair(SteamApexInfo info)
         {
             if (info == null || string.IsNullOrEmpty(info.JavelinInstallerPath) || !File.Exists(info.JavelinInstallerPath))

@@ -157,10 +157,11 @@ namespace ApexConnect.Models
             UpstreamPass = "";
             FailoverProxyList = "socks5://127.0.0.1:1080\nsocks5://127.0.0.1:2080\nhttp://127.0.0.1:2081";
             EnableBuiltInDpiEngine = true;
-            BuiltInDpiPreset = "FAKE TLS AUTO (Рекомендуемый)";
+            BuiltInDpiPreset = "YOUTUBE ULTRA (multisplit sniext+1 + ts)";
             AutoSwitchDpiPreset = true;
             AutoPauseZapretForApex = false;
             AutoResumeZapretAfterApex = true;
+            DisableBrowserQuic = true;
             UiFontSize = 13.5;
             UiFontFamily = "Segoe UI Variable Text";
             UiDarkTheme = false;
@@ -171,10 +172,11 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 5;
+            ConfigVersion = 6;
         }
 
         public int ConfigVersion { get; set; }
+        public bool DisableBrowserQuic { get; set; }
         public string UpdateRepoSlug { get; set; }
         public double UiFontSize { get; set; }
         public string UiFontFamily { get; set; }

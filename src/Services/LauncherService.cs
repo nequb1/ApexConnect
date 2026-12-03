@@ -53,6 +53,12 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 5;
                                 SaveConfig(cfg);
                             }
+                            if (cfg.ConfigVersion < 6)
+                            {
+                                cfg.DisableBrowserQuic = true;
+                                cfg.ConfigVersion = 6;
+                                SaveConfig(cfg);
+                            }
                             return cfg;
                         }
                     }
@@ -68,8 +74,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 5)
-                        config.ConfigVersion = 5;
+                    if (config != null && config.ConfigVersion < 6)
+                        config.ConfigVersion = 6;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();
