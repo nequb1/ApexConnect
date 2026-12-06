@@ -21,6 +21,9 @@ namespace ApexConnect.Services
         public bool YtApiOk { get; set; }
         public bool YtVideoOk { get; set; }
         public bool YtMediaOk { get; set; }
+        public int DiscordLatencyMs { get; set; }
+        public int YouTubeLatencyMs { get; set; }
+        public DateTime CheckedAtUtc { get; set; }
         public string YouTubeDetail
         {
             get
@@ -64,6 +67,7 @@ namespace ApexConnect.Services
         private static readonly object StartLock = new object();
         private static Process _winwsProcess;
         private static string _activePresetName = "";
+        private static volatile DpiProbeScore _lastProbeScore;
         private static Dictionary<string, string> _presetArgsCache;
         private static string[] _loadedPresetNames;
 
@@ -112,6 +116,32 @@ namespace ApexConnect.Services
         public static string ActivePresetName
         {
             get { return _activePresetName; }
+        }
+
+        public static DpiProbeScore LastProbeScore
+        {
+            get { return _lastProbeScore; }
+        }
+
+        public static bool TryParseHybridPreset(string presetName, out string discordPreset, out string youtubePreset)
+        {
+            discordPreset = null;
+            youtubePreset = null;
+            if (string.IsNullOrWhiteSpace(presetName) ||
+                !presetName.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string body = presetName.Substring(HybridPrefix.Length);
+            int sep = body.IndexOf(HybridSeparator, StringComparison.Ordinal);
+            if (sep <= 0)
+                return false;
+            discordPreset = body.Substring(0, sep).Trim();
+            youtubePreset = body.Substring(sep + HybridSeparator.Length).Trim();
+            return !string.IsNullOrEmpty(discordPreset) && !string.IsNullOrEmpty(youtubePreset);
+        }
+
+        public static string FormatHybridPresetName(string discordPreset, string youtubePreset)
+        {
+            return HybridPrefix + (discordPreset ?? "").Trim() + HybridSeparator + (youtubePreset ?? "").Trim();
         }
 
         public static string EnsureExtracted()
@@ -478,6 +508,7 @@ namespace ApexConnect.Services
 
         public static void Stop()
         {
+            _lastProbeScore = null;
             StopProcessOnly();
             if (NetworkFixerService.IsAdministrator())
             {
@@ -504,22 +535,36 @@ namespace ApexConnect.Services
 
         public static async Task<DpiProbeScore> ProbeDiscordAndYouTubeDirectAsync(CancellationToken ct)
         {
-            var score = new DpiProbeScore();
-            Task<bool> tDiscordApi = ProbeSingleUrlAsync(DirectProbeHttp, "https://discord.com/api/v9/experiments", ct);
-            Task<bool> tDiscordGw = ProbeSingleUrlAsync(DirectProbeHttp, "https://gateway.discord.gg/", ct);
-            Task<bool> tYtWeb = ProbeSingleUrlAsync(DirectProbeHttp, "https://www.youtube.com/generate_204", ct);
-            Task<bool> tYtApi = ProbeSingleUrlAsync(DirectProbeHttp, "https://youtubei.googleapis.com/generate_204", ct);
-            Task<bool> tYtVideo = ProbeSingleUrlAsync(DirectProbeHttp, "https://redirector.googlevideo.com/generate_204", ct);
+            var score = new DpiProbeScore { CheckedAtUtc = DateTime.UtcNow };
+            Task<int> tDiscordApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://discord.com/api/v9/experiments", ct);
+            Task<int> tDiscordGw = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://gateway.discord.gg/", ct);
+            Task<int> tYtWeb = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://www.youtube.com/generate_204", ct);
+            Task<int> tYtApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://youtubei.googleapis.com/generate_204", ct);
+            Task<int> tYtVideo = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://redirector.googlevideo.com/generate_204", ct);
             Task<bool> tYtMedia = ProbeBodyDownloadAsync(DirectProbeHttp, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", 10000, ct);
 
             await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtMedia).ConfigureAwait(false);
-            score.DiscordApiOk = tDiscordApi.Result;
-            score.DiscordGatewayOk = tDiscordGw.Result;
-            score.YtWebOk = tYtWeb.Result;
-            score.YtApiOk = tYtApi.Result;
-            score.YtVideoOk = tYtVideo.Result;
+            score.DiscordApiOk = tDiscordApi.Result >= 0;
+            score.DiscordGatewayOk = tDiscordGw.Result >= 0;
+            score.YtWebOk = tYtWeb.Result >= 0;
+            score.YtApiOk = tYtApi.Result >= 0;
+            score.YtVideoOk = tYtVideo.Result >= 0;
             score.YtMediaOk = tYtMedia.Result;
             score.YouTubeOk = score.YtWebOk && score.YtApiOk && score.YtVideoOk && score.YtMediaOk;
+
+            if (score.DiscordApiOk && score.DiscordGatewayOk)
+                score.DiscordLatencyMs = Math.Max(1, (tDiscordApi.Result + tDiscordGw.Result) / 2);
+            else if (score.DiscordApiOk)
+                score.DiscordLatencyMs = Math.Max(1, tDiscordApi.Result);
+            else if (score.DiscordGatewayOk)
+                score.DiscordLatencyMs = Math.Max(1, tDiscordGw.Result);
+
+            if (score.YtWebOk)
+                score.YouTubeLatencyMs = Math.Max(1, tYtWeb.Result);
+            else if (score.YtApiOk)
+                score.YouTubeLatencyMs = Math.Max(1, tYtApi.Result);
+
+            _lastProbeScore = score;
             return score;
         }
 
@@ -557,10 +602,11 @@ namespace ApexConnect.Services
             return false;
         }
 
-        private static async Task<bool> ProbeSingleUrlAsync(HttpClient http, string url, CancellationToken ct)
+        private static async Task<int> ProbeSingleUrlTimedAsync(HttpClient http, string url, CancellationToken ct)
         {
             for (int attempt = 0; attempt < 2; attempt++)
             {
+                var sw = Stopwatch.StartNew();
                 try
                 {
                     using (var req = new HttpRequestMessage(HttpMethod.Get, url))
@@ -569,23 +615,24 @@ namespace ApexConnect.Services
                         req.Headers.ConnectionClose = true;
                         using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                         {
+                            sw.Stop();
                             int code = (int)resp.StatusCode;
                             if (code >= 200 && code < 500)
-                                return true;
+                                return (int)sw.ElapsedMilliseconds;
                         }
                     }
                 }
                 catch
                 {
                     if (ct.IsCancellationRequested)
-                        return false;
+                        return -1;
                 }
                 if (attempt == 0)
                 {
-                    try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return false; }
+                    try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return -1; }
                 }
             }
-            return false;
+            return -1;
         }
 
         public static async Task<PresetAutoSearchResult> AutoFindWorkingPresetAsync(

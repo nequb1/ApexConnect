@@ -91,6 +91,11 @@ namespace ApexConnect.UI
         // Built-in DPI Engine Controls
         private CheckBox _chkBuiltInDpi;
         private ComboBox _cmbDpiPreset;
+        private RadioButton _rbDpiAutoMode;
+        private RadioButton _rbDpiManualHybridMode;
+        private StackPanel _manualHybridPanel;
+        private ComboBox _cmbHybridDiscord;
+        private ComboBox _cmbHybridYoutube;
         private CheckBox _chkAutoSwitchDpi;
         private CheckBox _chkAutoPauseDpi;
         private CheckBox _chkAutoResumeDpi;
@@ -109,6 +114,17 @@ namespace ApexConnect.UI
         private volatile bool _cachedApexUp;
         private volatile bool _cachedDpiUp;
         private DateTime _lastProcPollUtc = DateTime.MinValue;
+        private int _liveProbeBusy;
+        private DateTime _lastLiveProbeUtc = DateTime.MinValue;
+
+        // Sites Catalog & User Lists Controls
+        private TextBox _txtSiteSearch;
+        private TextBox _txtCustomDomain;
+        private TextBlock _sitesSummaryText;
+        private StackPanel _sitesCatalogPanel;
+        private StackPanel _userIncludePanel;
+        private StackPanel _userExcludePanel;
+        private SiteBypassMode? _siteModeFilter;
 
         // Failover Pool Controls
         private CheckBox _chkUpstream;
@@ -486,6 +502,7 @@ namespace ApexConnect.UI
             _pages["dpi"] = BuildDpiPage();
             _pages["tg"] = BuildTelegramPage();
             _pages["net"] = BuildNetworkAndProxyPage();
+            _pages["sites"] = BuildSitesPage();
             _pages["diag"] = BuildDiagnosticsPage();
             _pages["logs"] = BuildLogsPage();
             _pages["settings"] = BuildSettingsPage();
@@ -712,6 +729,7 @@ namespace ApexConnect.UI
             AddRailNavButton(navStack, "dpi", "M13 2L4 14h7l-1 8 9-12h-7l1-8z", "Встроенный DPI (Discord / YouTube)");
             AddRailNavButton(navStack, "tg", "M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z", "Telegram (TG WS Proxy 1443 + CF)");
             AddRailNavButton(navStack, "net", "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z", "Apex Proxy 18080, PAC, DNS и Hosts");
+            AddRailNavButton(navStack, "sites", "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01", "База сайтов (Zapret vs VPN) и свои домены");
             AddRailNavButton(navStack, "diag", "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10zM9 12l2 2 4-4", "Диагностика узлов и Javelin");
             AddRailNavButton(navStack, "logs", "M4 6h16M4 12h16M4 18h10", "Журнал операций");
             AddRailNavButton(navStack, "settings", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z", "Настройки и размер шрифта");
@@ -1178,6 +1196,83 @@ namespace ApexConnect.UI
             presetRow.Children.Add(btnStopDpi);
             dpiStack.Children.Add(presetRow);
 
+            // Auto vs Manual HYBRID builder
+            string initDiscordP, initYoutubeP;
+            bool isHybridNow = EmbeddedZapretEngine.TryParseHybridPreset(_config.BuiltInDpiPreset, out initDiscordP, out initYoutubeP);
+
+            var modeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 8) };
+            _rbDpiAutoMode = new RadioButton
+            {
+                Content = "Авто-режим (общий пресет / автоподбор HYBRID)",
+                IsChecked = !isHybridNow,
+                Foreground = Theme.TextPrimary,
+                FontSize = 12.5,
+                Margin = new Thickness(0, 0, 16, 4),
+                GroupName = "DpiHybridMode"
+            };
+            _rbDpiManualHybridMode = new RadioButton
+            {
+                Content = "Ручной конструктор HYBRID (свой Discord + свой YouTube)",
+                IsChecked = isHybridNow,
+                Foreground = Theme.TextPrimary,
+                FontSize = 12.5,
+                Margin = new Thickness(0, 0, 0, 4),
+                GroupName = "DpiHybridMode"
+            };
+            modeRow.Children.Add(_rbDpiAutoMode);
+            modeRow.Children.Add(_rbDpiManualHybridMode);
+            dpiStack.Children.Add(modeRow);
+
+            _manualHybridPanel = new StackPanel
+            {
+                Visibility = isHybridNow ? Visibility.Visible : Visibility.Collapsed,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var hybridGrid = new Grid();
+            hybridGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hybridGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            hybridGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hybridGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            hybridGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var dsBox = new StackPanel();
+            dsBox.Children.Add(new TextBlock { Text = "Для Discord и игр:", FontSize = 11.5, Foreground = Theme.TextSecondary, Margin = new Thickness(0, 0, 0, 4) });
+            _cmbHybridDiscord = new ComboBox { Height = 32 };
+            foreach (string preset in EmbeddedZapretEngine.BuiltInPresets)
+                _cmbHybridDiscord.Items.Add(preset);
+            SelectComboItemByText(_cmbHybridDiscord, isHybridNow ? initDiscordP : "ALT4 (fake + multisplit + badseq 1000)");
+            dsBox.Children.Add(_cmbHybridDiscord);
+
+            var ytBox = new StackPanel();
+            ytBox.Children.Add(new TextBlock { Text = "Для YouTube и Google:", FontSize = 11.5, Foreground = Theme.TextSecondary, Margin = new Thickness(0, 0, 0, 4) });
+            _cmbHybridYoutube = new ComboBox { Height = 32 };
+            foreach (string preset in EmbeddedZapretEngine.BuiltInPresets)
+                _cmbHybridYoutube.Items.Add(preset);
+            SelectComboItemByText(_cmbHybridYoutube, isHybridNow ? initYoutubeP : "FAKE TLS AUTO (Рекомендуемый)");
+            ytBox.Children.Add(_cmbHybridYoutube);
+
+            var btnApplyHybrid = Theme.CreateButton("Собрать и применить HYBRID", Theme.AccentBlue, Theme.AccentBlueHover, 32, 12.0);
+            btnApplyHybrid.VerticalAlignment = VerticalAlignment.Bottom;
+            btnApplyHybrid.Click += (s, e) => ApplyManualHybridAction();
+
+            Grid.SetColumn(dsBox, 0);
+            Grid.SetColumn(ytBox, 2);
+            Grid.SetColumn(btnApplyHybrid, 4);
+            hybridGrid.Children.Add(dsBox);
+            hybridGrid.Children.Add(ytBox);
+            hybridGrid.Children.Add(btnApplyHybrid);
+            _manualHybridPanel.Children.Add(hybridGrid);
+            dpiStack.Children.Add(_manualHybridPanel);
+
+            _rbDpiAutoMode.Checked += (s, e) =>
+            {
+                if (_manualHybridPanel != null) _manualHybridPanel.Visibility = Visibility.Collapsed;
+            };
+            _rbDpiManualHybridMode.Checked += (s, e) =>
+            {
+                if (_manualHybridPanel != null) _manualHybridPanel.Visibility = Visibility.Visible;
+            };
+
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически менять обход Zapret при сбое Discord/YouTube", _config.AutoSwitchDpiPreset);
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
             _chkAutoResumeDpi = Theme.CreateCheckBox("Автовключение DPI-движка обратно после выхода из Apex Legends", _config.AutoResumeZapretAfterApex);
@@ -1524,6 +1619,379 @@ namespace ApexConnect.UI
 
             scroll.Content = stack;
             return scroll;
+        }
+
+        private UIElement BuildSitesPage()
+        {
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var stack = new StackPanel();
+
+            stack.Children.Add(Theme.CreateTitle("База сайтов (Zapret vs VPN) и свои домены", 20));
+            stack.Children.Add(Theme.CreateSubtitle(
+                "Справочник популярных сервисов: где достаточно встроенного Zapret, где из-за геоблока нужен VPN/Прокси, а какие российские сайты лучше оставить в исключениях."));
+            stack.Children.Add(new Border { Height = 10 });
+
+            // User Custom Domains Card
+            var userCardStack = new StackPanel();
+            userCardStack.Children.Add(Theme.CreateTitle("Мои домены (Zapret и Исключения)", 15));
+            userCardStack.Children.Add(Theme.CreateSubtitle(
+                "Добавьте любой сайт вручную — он сразу запишется в list-general-user.txt или list-exclude-user.txt и применится к DPI-движку."));
+
+            var addRow = new Grid { Margin = new Thickness(0, 8, 0, 10) };
+            addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _txtCustomDomain = Theme.CreateTextBox("");
+            _txtCustomDomain.ToolTip = "Например: rutracker.org или https://example.com";
+            _txtCustomDomain.Margin = new Thickness(0, 0, 8, 0);
+
+            var btnAddInclude = Theme.CreateButton("+ В Zapret", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 32, 12.0);
+            btnAddInclude.Margin = new Thickness(0, 0, 8, 0);
+            btnAddInclude.Click += (s, e) => AddUserDomainFromBox(false);
+
+            var btnAddExclude = Theme.CreateSecondaryButton("+ В исключения", 32);
+            btnAddExclude.Click += (s, e) => AddUserDomainFromBox(true);
+
+            Grid.SetColumn(_txtCustomDomain, 0);
+            Grid.SetColumn(btnAddInclude, 1);
+            Grid.SetColumn(btnAddExclude, 2);
+            addRow.Children.Add(_txtCustomDomain);
+            addRow.Children.Add(btnAddInclude);
+            addRow.Children.Add(btnAddExclude);
+            userCardStack.Children.Add(addRow);
+
+            var listsGrid = new Grid();
+            listsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            listsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+            listsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var incBox = new StackPanel();
+            incBox.Children.Add(new TextBlock { Text = "В обходе Zapret (list-general-user.txt):", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Theme.StatusGreen, Margin = new Thickness(0, 0, 0, 4) });
+            _userIncludePanel = new StackPanel();
+            incBox.Children.Add(_userIncludePanel);
+
+            var excBox = new StackPanel();
+            excBox.Children.Add(new TextBlock { Text = "В исключениях (list-exclude-user.txt):", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Theme.TextSecondary, Margin = new Thickness(0, 0, 0, 4) });
+            _userExcludePanel = new StackPanel();
+            excBox.Children.Add(_userExcludePanel);
+
+            Grid.SetColumn(incBox, 0);
+            Grid.SetColumn(excBox, 2);
+            listsGrid.Children.Add(incBox);
+            listsGrid.Children.Add(excBox);
+            userCardStack.Children.Add(listsGrid);
+            stack.Children.Add(Theme.CreateCard(userCardStack));
+
+            // Catalog Card
+            var catStack = new StackPanel();
+            catStack.Children.Add(Theme.CreateTitle("Каталог сайтов (Zapret vs VPN/Прокси)", 15));
+            _sitesSummaryText = Theme.CreateSubtitle("Загрузка базы...");
+            _sitesSummaryText.Margin = new Thickness(0, 2, 0, 8);
+            catStack.Children.Add(_sitesSummaryText);
+
+            var filterRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            filterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            filterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _txtSiteSearch = Theme.CreateTextBox("");
+            _txtSiteSearch.ToolTip = "Поиск по названию, домену или категории (например: youtube, chatgpt, spotify)";
+            _txtSiteSearch.Margin = new Thickness(0, 0, 8, 0);
+            _txtSiteSearch.TextChanged += (s, e) => RefreshSitesCatalogList();
+
+            var btnAddAllZapret = Theme.CreateButton("Добавить все Zapret-сайты в обход", Theme.AccentBlue, Theme.AccentBlueHover, 32, 12.0);
+            btnAddAllZapret.Click += (s, e) =>
+            {
+                int added = SiteCatalogService.AddAllZapretCatalogDomains();
+                ReloadDpiAfterListChange();
+                RefreshUserDomainsLists();
+                RefreshSitesCatalogList();
+                LoggerService.Success(string.Format("База Zapret: добавлено {0} новых доменов в list-general-user.txt.", added));
+            };
+
+            Grid.SetColumn(_txtSiteSearch, 0);
+            Grid.SetColumn(btnAddAllZapret, 1);
+            filterRow.Children.Add(_txtSiteSearch);
+            filterRow.Children.Add(btnAddAllZapret);
+            catStack.Children.Add(filterRow);
+
+            var chipRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            AddSiteFilterChip(chipRow, "Все сайты", null, Theme.AccentDark);
+            AddSiteFilterChip(chipRow, "Работает Zapret", SiteBypassMode.Zapret, Theme.StatusGreen);
+            AddSiteFilterChip(chipRow, "Нужен VPN / Прокси", SiteBypassMode.VpnOrProxy, Theme.StatusAmber);
+            AddSiteFilterChip(chipRow, "РФ (Исключения)", SiteBypassMode.Direct, Theme.AccentBlue);
+            catStack.Children.Add(chipRow);
+
+            _sitesCatalogPanel = new StackPanel();
+            catStack.Children.Add(_sitesCatalogPanel);
+            stack.Children.Add(Theme.CreateCard(catStack));
+
+            RefreshUserDomainsLists();
+            RefreshSitesCatalogList();
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private void AddSiteFilterChip(WrapPanel panel, string label, SiteBypassMode? mode, SolidColorBrush accent)
+        {
+            var btn = Theme.CreateButton(label, accent, accent, 28, 11.5);
+            btn.Margin = new Thickness(0, 0, 8, 4);
+            btn.Click += (s, e) =>
+            {
+                _siteModeFilter = mode;
+                RefreshSitesCatalogList();
+            };
+            panel.Children.Add(btn);
+        }
+
+        private void AddUserDomainFromBox(bool isExclude)
+        {
+            if (_txtCustomDomain == null) return;
+            string raw = (_txtCustomDomain.Text ?? "").Trim();
+            string norm = SiteCatalogService.NormalizeDomain(raw);
+            if (norm == null)
+            {
+                MessageBox.Show("Введите корректный домен, например: rutracker.org", "Домены Zapret", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            SiteCatalogService.AddUserDomain(norm, isExclude);
+            _txtCustomDomain.Text = "";
+            ReloadDpiAfterListChange();
+            RefreshUserDomainsLists();
+            RefreshSitesCatalogList();
+            LoggerService.Success(string.Format("Домен '{0}' добавлен {1}.", norm, isExclude ? "в исключения" : "в обход Zapret"));
+        }
+
+        private void ReloadDpiAfterListChange()
+        {
+            if (EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator())
+            {
+                string preset = _config.BuiltInDpiPreset;
+                Task.Run(() => { try { EmbeddedZapretEngine.Start(preset); } catch { } });
+            }
+        }
+
+        private void RefreshUserDomainsLists()
+        {
+            if (_userIncludePanel == null || _userExcludePanel == null) return;
+            PopulateDomainChips(_userIncludePanel, SiteCatalogService.GetUserIncludeDomains(), false);
+            PopulateDomainChips(_userExcludePanel, SiteCatalogService.GetUserExcludeDomains(), true);
+        }
+
+        private void PopulateDomainChips(StackPanel panel, List<string> domains, bool isExclude)
+        {
+            panel.Children.Clear();
+            if (domains == null || domains.Count == 0)
+            {
+                panel.Children.Add(new TextBlock { Text = "Список пуст", FontSize = 11.5, Foreground = Theme.TextMuted });
+                return;
+            }
+            var wrap = new WrapPanel();
+            foreach (string d in domains)
+            {
+                string domain = d;
+                var pill = new Border
+                {
+                    Background = Theme.BgInput,
+                    BorderBrush = Theme.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(8, 3, 6, 3),
+                    Margin = new Thickness(0, 0, 6, 6)
+                };
+                var sp = new StackPanel { Orientation = Orientation.Horizontal };
+                sp.Children.Add(new TextBlock { Text = domain, FontSize = 11.5, Foreground = Theme.TextPrimary, VerticalAlignment = VerticalAlignment.Center });
+                var delBtn = new Button
+                {
+                    Content = "×",
+                    FontSize = 13,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = Theme.StatusRed,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(5, 0, 2, 0),
+                    Cursor = Cursors.Hand,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                delBtn.Click += (s, e) =>
+                {
+                    SiteCatalogService.RemoveUserDomain(domain, isExclude);
+                    ReloadDpiAfterListChange();
+                    RefreshUserDomainsLists();
+                    RefreshSitesCatalogList();
+                };
+                sp.Children.Add(delBtn);
+                pill.Child = sp;
+                wrap.Children.Add(pill);
+            }
+            panel.Children.Add(wrap);
+        }
+
+        private void RefreshSitesCatalogList()
+        {
+            if (_sitesCatalogPanel == null) return;
+            _sitesCatalogPanel.Children.Clear();
+
+            SiteCatalogEntry[] catalog = SiteCatalogService.GetCatalog();
+            int zCnt = 0, vCnt = 0, dCnt = 0;
+            foreach (var c in catalog)
+            {
+                if (c.Mode == SiteBypassMode.Zapret) zCnt++;
+                else if (c.Mode == SiteBypassMode.VpnOrProxy) vCnt++;
+                else dCnt++;
+            }
+            if (_sitesSummaryText != null)
+            {
+                _sitesSummaryText.Text = string.Format(
+                    "Всего в базе: {0} сервисов • Zapret: {1} • Нужен VPN/Прокси: {2} • РФ (прямой): {3}",
+                    catalog.Length, zCnt, vCnt, dCnt);
+            }
+
+            string q = (_txtSiteSearch != null ? _txtSiteSearch.Text : "") ?? "";
+            q = q.Trim().ToLowerInvariant();
+
+            HashSet<string> activeZapret = SiteCatalogService.GetAllActiveZapretDomains();
+            HashSet<string> activeExclude = SiteCatalogService.GetAllActiveExcludeDomains();
+
+            int shown = 0;
+            foreach (SiteCatalogEntry entry in catalog)
+            {
+                if (_siteModeFilter.HasValue && entry.Mode != _siteModeFilter.Value)
+                    continue;
+                if (!string.IsNullOrEmpty(q))
+                {
+                    bool hit = (entry.Name != null && entry.Name.ToLowerInvariant().Contains(q)) ||
+                               (entry.Domain != null && entry.Domain.ToLowerInvariant().Contains(q)) ||
+                               (entry.Category != null && entry.Category.ToLowerInvariant().Contains(q)) ||
+                               (entry.Note != null && entry.Note.ToLowerInvariant().Contains(q));
+                    if (!hit) continue;
+                }
+
+                shown++;
+                var rowBorder = new Border
+                {
+                    Background = Theme.BgInput,
+                    BorderBrush = Theme.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 0, 6)
+                };
+                var grid = new Grid();
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var infoStack = new StackPanel();
+                var titleLine = new StackPanel { Orientation = Orientation.Horizontal };
+                titleLine.Children.Add(new TextBlock
+                {
+                    Text = entry.Name + " (" + entry.Domain + ")",
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = Theme.TextPrimary
+                });
+                titleLine.Children.Add(new TextBlock
+                {
+                    Text = "  •  " + entry.Category,
+                    FontSize = 11.5,
+                    Foreground = Theme.TextMuted,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                infoStack.Children.Add(titleLine);
+                infoStack.Children.Add(new TextBlock
+                {
+                    Text = entry.Note,
+                    FontSize = 11.5,
+                    Foreground = Theme.TextSecondary,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+
+                string badgeText = entry.Mode == SiteBypassMode.Zapret
+                    ? "ZAPRET"
+                    : (entry.Mode == SiteBypassMode.VpnOrProxy ? "НУЖЕН VPN" : "РФ / ПРЯМОЙ");
+                Brush badgeColor = entry.Mode == SiteBypassMode.Zapret
+                    ? Theme.StatusGreen
+                    : (entry.Mode == SiteBypassMode.VpnOrProxy ? Theme.StatusAmber : Theme.AccentBlue);
+
+                var badge = new Border
+                {
+                    Background = badgeColor,
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(8, 3, 8, 3),
+                    Margin = new Thickness(8, 0, 8, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock { Text = badgeText, FontSize = 10.5, FontWeight = FontWeights.Bold, Foreground = Brushes.White }
+                };
+
+                UIElement actionEl = new Border { Width = 1 };
+                if (entry.Mode == SiteBypassMode.Zapret)
+                {
+                    bool inList = activeZapret.Contains(entry.Domain);
+                    if (inList)
+                    {
+                        actionEl = new TextBlock { Text = "В обходе ✓", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = Theme.StatusGreen, VerticalAlignment = VerticalAlignment.Center };
+                    }
+                    else
+                    {
+                        var btn = Theme.CreateButton("+ В Zapret", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 26, 11.0);
+                        SiteCatalogEntry captured = entry;
+                        btn.Click += (s, e) =>
+                        {
+                            var toAdd = new List<string> { captured.Domain };
+                            if (captured.ExtraDomains != null) toAdd.AddRange(captured.ExtraDomains);
+                            SiteCatalogService.AddUserDomains(toAdd, false);
+                            ReloadDpiAfterListChange();
+                            RefreshUserDomainsLists();
+                            RefreshSitesCatalogList();
+                        };
+                        actionEl = btn;
+                    }
+                }
+                else if (entry.Mode == SiteBypassMode.Direct)
+                {
+                    bool inEx = activeExclude.Contains(entry.Domain);
+                    if (inEx)
+                    {
+                        actionEl = new TextBlock { Text = "Исключён ✓", FontSize = 11.5, Foreground = Theme.TextSecondary, VerticalAlignment = VerticalAlignment.Center };
+                    }
+                    else
+                    {
+                        var btn = Theme.CreateSecondaryButton("+ В исключения", 26);
+                        SiteCatalogEntry captured = entry;
+                        btn.Click += (s, e) =>
+                        {
+                            var toAdd = new List<string> { captured.Domain };
+                            if (captured.ExtraDomains != null) toAdd.AddRange(captured.ExtraDomains);
+                            SiteCatalogService.AddUserDomains(toAdd, true);
+                            ReloadDpiAfterListChange();
+                            RefreshUserDomainsLists();
+                            RefreshSitesCatalogList();
+                        };
+                        actionEl = btn;
+                    }
+                }
+                else
+                {
+                    actionEl = new TextBlock { Text = "Внешний прокси / VPN", FontSize = 11.0, Foreground = Theme.StatusAmber, VerticalAlignment = VerticalAlignment.Center };
+                }
+
+                Grid.SetColumn(infoStack, 0);
+                Grid.SetColumn(badge, 1);
+                Grid.SetColumn(actionEl, 2);
+                grid.Children.Add(infoStack);
+                grid.Children.Add(badge);
+                grid.Children.Add(actionEl);
+                rowBorder.Child = grid;
+                _sitesCatalogPanel.Children.Add(rowBorder);
+            }
+
+            if (shown == 0)
+            {
+                _sitesCatalogPanel.Children.Add(new TextBlock { Text = "Ничего не найдено по фильтру.", FontSize = 12, Foreground = Theme.TextMuted });
+            }
         }
 
         private UIElement BuildDiagnosticsPage()
@@ -3145,7 +3613,79 @@ namespace ApexConnect.UI
                 }
             }
 
+            // Lightweight live telemetry probe for home card (YouTube + Discord status & latency)
+            DpiProbeScore prevLive = EmbeddedZapretEngine.LastProbeScore;
+            bool probeDue = prevLive == null || (DateTime.UtcNow - prevLive.CheckedAtUtc).TotalSeconds >= 25;
+            if (dpiUp && !_isSearchingPreset && !_forceRealExit && probeDue &&
+                (DateTime.UtcNow - _lastLiveProbeUtc).TotalSeconds >= 25 &&
+                Interlocked.CompareExchange(ref _liveProbeBusy, 1, 0) == 0)
+            {
+                _lastLiveProbeUtc = DateTime.UtcNow;
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                    }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _liveProbeBusy, 0);
+                    }
+                });
+            }
+
             RefreshLiveStatuses(dpiUp);
+        }
+
+        private static void SelectComboItemByText(ComboBox cmb, string text)
+        {
+            if (cmb == null || string.IsNullOrWhiteSpace(text)) return;
+            for (int i = 0; i < cmb.Items.Count; i++)
+            {
+                string item = cmb.Items[i] as string;
+                if (item != null && item.Equals(text, StringComparison.OrdinalIgnoreCase))
+                {
+                    cmb.SelectedIndex = i;
+                    return;
+                }
+            }
+            if (cmb.Items.Count > 0 && cmb.SelectedIndex < 0)
+                cmb.SelectedIndex = 0;
+        }
+
+        private void ApplyManualHybridAction()
+        {
+            if (_cmbHybridDiscord == null || _cmbHybridYoutube == null) return;
+            string dPreset = (_cmbHybridDiscord.SelectedItem as string) ?? EmbeddedZapretEngine.BuiltInPresets[0];
+            string yPreset = (_cmbHybridYoutube.SelectedItem as string) ?? EmbeddedZapretEngine.BuiltInPresets[0];
+            string hybrid = dPreset.Equals(yPreset, StringComparison.OrdinalIgnoreCase)
+                ? dPreset
+                : EmbeddedZapretEngine.FormatHybridPresetName(dPreset, yPreset);
+
+            _config.BuiltInDpiPreset = hybrid;
+            LauncherService.SaveConfig(_config);
+            SelectDpiPresetInCombo(hybrid);
+
+            if (!NetworkFixerService.IsAdministrator())
+            {
+                RunAdminSync(() => { });
+                return;
+            }
+            Task.Run(() =>
+            {
+                try
+                {
+                    EmbeddedZapretEngine.Start(hybrid);
+                    _proxy.RefreshPacIfRunning(_config);
+                    var unused = EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token);
+                    Dispatcher.BeginInvoke(new Action(() => { RefreshConflictsList(); RefreshLiveStatuses(); }));
+                }
+                catch (Exception ex)
+                {
+                    LoggerService.Error("Ошибка запуска HYBRID: " + ex.Message);
+                }
+            });
         }
 
         private void SelectDpiPresetInCombo(string presetName)
@@ -3153,6 +3693,13 @@ namespace ApexConnect.UI
             if (_cmbDpiPreset == null) return;
             if (!string.IsNullOrWhiteSpace(presetName))
             {
+                string dP, yP;
+                if (EmbeddedZapretEngine.TryParseHybridPreset(presetName, out dP, out yP))
+                {
+                    SelectComboItemByText(_cmbHybridDiscord, dP);
+                    SelectComboItemByText(_cmbHybridYoutube, yP);
+                }
+
                 for (int i = _cmbDpiPreset.Items.Count - 1; i >= 0; i--)
                 {
                     string item = _cmbDpiPreset.Items[i] as string;
@@ -3237,17 +3784,36 @@ namespace ApexConnect.UI
                         ? "HYBRID"
                         : rawPreset.Split('(')[0].Trim();
                     string dpiLabel = string.IsNullOrEmpty(shortName) ? "ВКЛ" : shortName;
-                    _dpiCardValueText.Text = dpiLabel;
-                    _dpiEngineStatusText.Text = "Состояние: работает (" + dpiLabel + ")";
+                    DpiProbeScore live = EmbeddedZapretEngine.LastProbeScore;
+                    if (live != null)
+                    {
+                        string ytPart = live.YouTubeOk
+                            ? (live.YouTubeLatencyMs > 0 ? string.Format("OK {0}мс", live.YouTubeLatencyMs) : "OK")
+                            : "FAIL";
+                        string dsPart = live.AllDiscordOk
+                            ? (live.DiscordLatencyMs > 0 ? string.Format("OK {0}мс", live.DiscordLatencyMs) : "OK")
+                            : "FAIL";
+                        _dpiCardValueText.Text = string.Format("YT:{0} • DS:{1}", ytPart, dsPart);
+                        _dpiCardValueText.Foreground = live.AllOk ? Theme.StatusGreen : (live.Score > 0 ? Theme.StatusAmber : Theme.StatusRed);
+                        _dpiEngineStatusText.Text = string.Format("Состояние: работает ({0}) • YT: {1} • DS: {2}", dpiLabel, ytPart, dsPart);
+                    }
+                    else
+                    {
+                        _dpiCardValueText.Text = dpiLabel;
+                        _dpiCardValueText.Foreground = Theme.TextPrimary;
+                        _dpiEngineStatusText.Text = "Состояние: работает (" + dpiLabel + ")";
+                    }
                 }
                 else if (_dpiPausedByApex)
                 {
                     _dpiCardValueText.Text = "ПАУЗА";
+                    _dpiCardValueText.Foreground = Theme.StatusAmber;
                     _dpiEngineStatusText.Text = "Состояние: пауза (Apex)";
                 }
                 else
                 {
                     _dpiCardValueText.Text = "выкл";
+                    _dpiCardValueText.Foreground = Theme.TextPrimary;
                     _dpiEngineStatusText.Text = "Состояние: остановлен";
                 }
             }
