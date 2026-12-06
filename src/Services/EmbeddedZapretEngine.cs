@@ -50,6 +50,8 @@ namespace ApexConnect.Services
 
     public static class EmbeddedZapretEngine
     {
+        public const string HybridPrefix = "HYBRID: ";
+        private const string HybridSeparator = " || ";
         private const string ResourceName = "zapret_bundle.zip";
         private const string BundleVersion = "v1.10.4-apexconnect-4";
 
@@ -294,13 +296,43 @@ namespace ApexConnect.Services
         {
             EnsurePresetsLoaded(false);
 
+            if (!string.IsNullOrWhiteSpace(presetName) &&
+                presetName.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string body = presetName.Substring(HybridPrefix.Length);
+                int sep = body.IndexOf(HybridSeparator, StringComparison.Ordinal);
+                if (sep > 0)
+                {
+                    string discordPreset = body.Substring(0, sep).Trim();
+                    string youtubePreset = body.Substring(sep + HybridSeparator.Length).Trim();
+                    string hybrid = BuildHybridArguments(discordPreset, youtubePreset, bin, lists);
+                    if (!string.IsNullOrEmpty(hybrid))
+                        return hybrid;
+                }
+            }
+
+            string template = GetPresetTemplate(presetName);
+            if (!string.IsNullOrEmpty(template))
+                return template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
+
+            return string.Format(
+                "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
+                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
+                "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{1}quic_initial_www_google_com.bin\" --new " +
+                "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
+                "--filter-tcp=80,443,8443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
+                "--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=11 --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=! --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
+                lists, bin);
+        }
+
+        private static string GetPresetTemplate(string presetName)
+        {
             string template = null;
             if (_presetArgsCache != null && !string.IsNullOrEmpty(presetName))
             {
                 _presetArgsCache.TryGetValue(presetName, out template);
                 if (template == null)
                 {
-                    // Fuzzy match for renamed preset titles from older configs
                     foreach (var kv in _presetArgsCache)
                     {
                         if (kv.Key.IndexOf(presetName, StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -314,21 +346,59 @@ namespace ApexConnect.Services
             }
 
             if (template == null && _presetArgsCache != null && _loadedPresetNames != null && _loadedPresetNames.Length > 0)
-            {
                 _presetArgsCache.TryGetValue(_loadedPresetNames[0], out template);
+
+            return template;
+        }
+
+        private static string BuildHybridArguments(string discordPreset, string youtubePreset, string bin, string lists)
+        {
+            string discordTemplate = GetPresetTemplate(discordPreset);
+            string youtubeTemplate = GetPresetTemplate(youtubePreset);
+            if (string.IsNullOrEmpty(discordTemplate) || string.IsNullOrEmpty(youtubeTemplate))
+                return null;
+
+            string[] ytBlocks = youtubeTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries);
+            string ytGoogleBlock = null;
+            foreach (string block in ytBlocks)
+            {
+                if (block.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    ytGoogleBlock = block.Trim();
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(ytGoogleBlock))
+                return null;
+
+            var discordBlocks = new List<string>(
+                discordTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries));
+            bool replaced = false;
+            for (int i = 0; i < discordBlocks.Count; i++)
+            {
+                if (discordBlocks[i].IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    discordBlocks[i] = ytGoogleBlock;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+            {
+                int insertAt = discordBlocks.Count;
+                for (int i = 0; i < discordBlocks.Count; i++)
+                {
+                    if (discordBlocks[i].IndexOf("list-general.txt", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        discordBlocks[i].IndexOf("--filter-tcp=", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        insertAt = i;
+                        break;
+                    }
+                }
+                discordBlocks.Insert(insertAt, ytGoogleBlock);
             }
 
-            if (!string.IsNullOrEmpty(template))
-                return template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
-
-            return string.Format(
-                "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
-                "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{1}quic_initial_www_google_com.bin\" --new " +
-                "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                "--filter-tcp=80,443,8443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
-                "--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=11 --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=! --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
-                lists, bin);
+            return string.Join(" --new ", discordBlocks).Replace("{BIN}", bin).Replace("{LISTS}", lists);
         }
 
         public static void Start(string presetName)
@@ -533,6 +603,8 @@ namespace ApexConnect.Services
             string[] allPresets = BuiltInPresets;
             string[] preferredOrder =
             {
+                "ALT4 (fake + multisplit + badseq 1000)",
+                "FAKE TLS AUTO (Рекомендуемый)",
                 "SIMPLE FAKE (ts + google)",
                 "ALT12 (fake + multisplit + hostfakesplit)",
                 "ALT13 (hostfakesplit mail.ru)",
@@ -543,7 +615,8 @@ namespace ApexConnect.Services
                 "ALT (fake + fakedsplit + ts)"
             };
             var ordered = new List<string>();
-            if (!string.IsNullOrWhiteSpace(currentPreset) && Array.IndexOf(allPresets, currentPreset) >= 0)
+            if (!string.IsNullOrWhiteSpace(currentPreset) &&
+                (currentPreset.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase) || Array.IndexOf(allPresets, currentPreset) >= 0))
                 ordered.Add(currentPreset);
             foreach (string p in preferredOrder)
             {
@@ -558,6 +631,9 @@ namespace ApexConnect.Services
 
             string bestPreset = ordered[0];
             DpiProbeScore bestScore = new DpiProbeScore();
+            string firstDiscordOkPreset = null;
+            string firstYouTubeOkPreset = null;
+            var testedHybrids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int i = 0; i < ordered.Count; i++)
             {
@@ -602,6 +678,53 @@ namespace ApexConnect.Services
                     result.SelectedPreset = preset;
                     result.BestScore = sc;
                     return result;
+                }
+
+                if (firstDiscordOkPreset == null && sc.AllDiscordOk && !preset.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase))
+                    firstDiscordOkPreset = preset;
+                if (firstYouTubeOkPreset == null && sc.YouTubeOk && !preset.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase))
+                    firstYouTubeOkPreset = preset;
+
+                // As soon as we find both a working Discord preset and a working YouTube preset, test their hybrid immediately
+                if (firstDiscordOkPreset != null && firstYouTubeOkPreset != null &&
+                    !string.Equals(firstDiscordOkPreset, firstYouTubeOkPreset, StringComparison.OrdinalIgnoreCase))
+                {
+                    string hybridName = HybridPrefix + firstDiscordOkPreset + HybridSeparator + firstYouTubeOkPreset;
+                    if (testedHybrids.Add(hybridName))
+                    {
+                        if (onAttemptPreset != null)
+                            onAttemptPreset("Проверка гибрида Discord + YouTube...");
+                        try
+                        {
+                            Start(hybridName);
+                            await Task.Delay(1200, ct).ConfigureAwait(false);
+                            DpiProbeScore hScore = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
+                            LoggerService.Info(string.Format(
+                                "Тест гибрида [{0}]: Discord API={1}, Discord GW={2}, YouTube={3} ({4}/3)",
+                                hybridName,
+                                hScore.DiscordApiOk ? "OK" : "FAIL",
+                                hScore.DiscordGatewayOk ? "OK" : "FAIL",
+                                hScore.YouTubeOk ? "OK" : "FAIL (" + hScore.YouTubeDetail + ")",
+                                hScore.Score));
+
+                            if (hScore.Score > bestScore.Score)
+                            {
+                                bestScore = hScore;
+                                bestPreset = hybridName;
+                            }
+                            if (hScore.AllOk)
+                            {
+                                result.FoundFull = true;
+                                result.SelectedPreset = hybridName;
+                                result.BestScore = hScore;
+                                return result;
+                            }
+                        }
+                        catch (Exception hex)
+                        {
+                            LoggerService.Warn("Гибридная стратегия не запустилась: " + hex.Message);
+                        }
+                    }
                 }
             }
 

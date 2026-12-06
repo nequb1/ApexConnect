@@ -1141,9 +1141,7 @@ namespace ApexConnect.UI
             _cmbDpiPreset = new ComboBox { Height = 34, Margin = new Thickness(0, 0, 8, 0) };
             foreach (string preset in EmbeddedZapretEngine.BuiltInPresets)
                 _cmbDpiPreset.Items.Add(preset);
-            int pIdx = Array.FindIndex(EmbeddedZapretEngine.BuiltInPresets,
-                x => x.Equals(_config.BuiltInDpiPreset, StringComparison.OrdinalIgnoreCase));
-            _cmbDpiPreset.SelectedIndex = pIdx >= 0 ? pIdx : 0;
+            SelectDpiPresetInCombo(_config.BuiltInDpiPreset);
 
             var btnApplyPreset = Theme.CreateButton("Применить", Theme.AccentDark, Theme.AccentDarkHover, 34, 12.5);
             btnApplyPreset.Margin = new Thickness(0, 0, 8, 0);
@@ -2672,9 +2670,7 @@ namespace ApexConnect.UI
                 {
                     _config.BuiltInDpiPreset = res.SelectedPreset;
                     LauncherService.SaveConfig(_config);
-                    int idx = Array.FindIndex(EmbeddedZapretEngine.BuiltInPresets,
-                        x => x.Equals(res.SelectedPreset, StringComparison.OrdinalIgnoreCase));
-                    if (idx >= 0) _cmbDpiPreset.SelectedIndex = idx;
+                    SelectDpiPresetInCombo(res.SelectedPreset);
 
                     if (res.FoundFull)
                     {
@@ -3120,6 +3116,49 @@ namespace ApexConnect.UI
             RefreshLiveStatuses(dpiUp);
         }
 
+        private void SelectDpiPresetInCombo(string presetName)
+        {
+            if (_cmbDpiPreset == null) return;
+            if (!string.IsNullOrWhiteSpace(presetName))
+            {
+                for (int i = _cmbDpiPreset.Items.Count - 1; i >= 0; i--)
+                {
+                    string item = _cmbDpiPreset.Items[i] as string;
+                    if (item != null &&
+                        item.StartsWith(EmbeddedZapretEngine.HybridPrefix, StringComparison.OrdinalIgnoreCase) &&
+                        !item.Equals(presetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _cmbDpiPreset.Items.RemoveAt(i);
+                    }
+                }
+
+                int found = -1;
+                for (int i = 0; i < _cmbDpiPreset.Items.Count; i++)
+                {
+                    string item = _cmbDpiPreset.Items[i] as string;
+                    if (item != null && item.Equals(presetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+
+                if (found < 0 && presetName.StartsWith(EmbeddedZapretEngine.HybridPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cmbDpiPreset.Items.Insert(0, presetName);
+                    found = 0;
+                }
+
+                if (found >= 0)
+                {
+                    _cmbDpiPreset.SelectedIndex = found;
+                    return;
+                }
+            }
+            if (_cmbDpiPreset.Items.Count > 0 && _cmbDpiPreset.SelectedIndex < 0)
+                _cmbDpiPreset.SelectedIndex = 0;
+        }
+
         private void RefreshLiveStatuses()
         {
             bool dpiUp = EmbeddedZapretEngine.IsRunning();
@@ -3161,7 +3200,10 @@ namespace ApexConnect.UI
             {
                 if (dpiUp)
                 {
-                    string shortName = (EmbeddedZapretEngine.ActivePresetName ?? "").Split('(')[0].Trim();
+                    string rawPreset = EmbeddedZapretEngine.ActivePresetName ?? "";
+                    string shortName = rawPreset.StartsWith(EmbeddedZapretEngine.HybridPrefix, StringComparison.OrdinalIgnoreCase)
+                        ? "HYBRID"
+                        : rawPreset.Split('(')[0].Trim();
                     string dpiLabel = string.IsNullOrEmpty(shortName) ? "ВКЛ" : shortName;
                     _dpiCardValueText.Text = dpiLabel;
                     _dpiEngineStatusText.Text = "Состояние: работает (" + dpiLabel + ")";
