@@ -26,8 +26,8 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "2.0.0";
-        public const string DisplayVersion = "2";
+        public const string CurrentVersion = "2.5.0";
+        public const string DisplayVersion = "2.5";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
@@ -103,13 +103,10 @@ namespace ApexConnect.Services
                         }
                     }
 
-                    string normLatest = string.IsNullOrEmpty(cleanLatest) || cleanLatest.Contains(".")
-                        ? cleanLatest
-                        : (cleanLatest + ".0.0");
-
-                    Version vCur, vLat;
-                    if (Version.TryParse(CurrentVersion, out vCur) &&
-                        Version.TryParse(normLatest, out vLat) &&
+                    Version vCur = ParseComparableVersion(CurrentVersion);
+                    Version vLat = ParseComparableVersion(cleanLatest);
+                    if (vCur != null &&
+                        vLat != null &&
                         vLat > vCur &&
                         !string.IsNullOrEmpty(result.DownloadUrl))
                     {
@@ -224,6 +221,26 @@ namespace ApexConnect.Services
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             })) { }
+        }
+
+        private static Version ParseComparableVersion(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+            string clean = raw.Trim().TrimStart('v', 'V');
+            int dash = clean.IndexOf('-');
+            if (dash > 0)
+                clean = clean.Substring(0, dash);
+            if (!clean.Contains("."))
+                clean += ".0.0.0";
+            Version v;
+            if (!Version.TryParse(clean, out v))
+                return null;
+            return new Version(
+                Math.Max(0, v.Major),
+                Math.Max(0, v.Minor),
+                Math.Max(0, v.Build),
+                Math.Max(0, v.Revision));
         }
 
         private static bool IsProtectedInstallDir(string dir)

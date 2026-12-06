@@ -136,6 +136,8 @@ namespace ApexConnect.UI
 
         private readonly bool _startMinimizedArg;
         private bool _forceRealExit;
+        private bool _cleanedUp;
+        private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
         private Action<string> _logHandler;
         private System.Windows.Forms.NotifyIcon _trayIcon;
         private EventWaitHandle _showWindowEvent;
@@ -2196,10 +2198,11 @@ namespace ApexConnect.UI
 
         private async Task CheckForUpdatesSilentlyAsync()
         {
+            CancellationToken ct = _shutdownCts.Token;
             try
             {
-                await Task.Delay(3000).ConfigureAwait(false);
-                var res = await UpdateService.CheckForUpdateAsync(_config.UpdateRepoSlug, CancellationToken.None).ConfigureAwait(false);
+                await Task.Delay(3000, ct).ConfigureAwait(false);
+                var res = await UpdateService.CheckForUpdateAsync(_config.UpdateRepoSlug, ct).ConfigureAwait(false);
                 if (res != null && res.HasUpdate)
                 {
                     _pendingUpdate = res;
@@ -2560,8 +2563,9 @@ namespace ApexConnect.UI
             {
                 LoggerService.Error("Не удалось открыть Telegram: " + ex.Message);
                 MessageBox.Show(
-                    string.Format("Добавьте прокси в Telegram Desktop вручную:\nТип: MTProto\nСервер: 127.0.0.1\nПорт: {0}\nКлюч: dd{1}",
-                        _tgWs.IsRunning ? _tgWs.ListenPort : _config.TgWsPort, _config.TgWsSecret),
+                    string.Format("Добавьте прокси в Telegram Desktop вручную:\nТип: MTProto\nСервер: 127.0.0.1\nПорт: {0}\nКлюч: {1}",
+                        _tgWs.IsRunning ? _tgWs.ListenPort : _config.TgWsPort,
+                        LauncherService.NormalizeMtprotoSecret(_config.TgWsSecret)),
                     "TG WS Proxy (MTProto)", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
@@ -2587,27 +2591,38 @@ namespace ApexConnect.UI
 
         private async Task RunStartupDpiVerifyAndAutoSwitchAsync()
         {
-            await Task.Delay(2500).ConfigureAwait(false);
-            if (_isSearchingPreset || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()) || !EmbeddedZapretEngine.IsRunning())
+            CancellationToken ct = _shutdownCts.Token;
+            try
+            {
+                await Task.Delay(2500, ct).ConfigureAwait(false);
+            }
+            catch { return; }
+
+            if (_forceRealExit || ct.IsCancellationRequested || _isSearchingPreset ||
+                (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()) ||
+                !EmbeddedZapretEngine.IsRunning())
                 return;
 
             try
             {
-                DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
+                DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
                 if (!sc.AllDiscordOk || !sc.YouTubeOk)
                 {
-                    await Task.Delay(600).ConfigureAwait(false);
-                    if (_isSearchingPreset || !EmbeddedZapretEngine.IsRunning())
+                    await Task.Delay(600, ct).ConfigureAwait(false);
+                    if (_forceRealExit || ct.IsCancellationRequested || _isSearchingPreset || !EmbeddedZapretEngine.IsRunning())
                         return;
-                    sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
+                    sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
                 }
-                if (!sc.AllDiscordOk || !sc.YouTubeOk)
+                if (!ct.IsCancellationRequested && !_forceRealExit && (!sc.AllDiscordOk || !sc.YouTubeOk))
                 {
                     LoggerService.Warn(string.Format(
-                        "Текущий обход Zapret не открыл все сервисы ({0}/3) — запускаю автоподбор из 22 стратегий...", sc.Score));
+                        "Текущий обход Zapret не открыл все сервисы ({0}/3) — запускаю автоподбор стратегии (с гибридным режимом)...", sc.Score));
+                    if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                        return;
                     bool discordAlreadyOpen = NetworkFixerService.IsProcessRunning("Discord");
                     Task autoTask = await Dispatcher.InvokeAsync(() => RunAutoSearchDpiAsync(discordAlreadyOpen));
-                    await autoTask.ConfigureAwait(false);
+                    if (autoTask != null)
+                        await autoTask.ConfigureAwait(false);
                 }
             }
             catch { }
@@ -2664,7 +2679,7 @@ namespace ApexConnect.UI
                             _dpiCardValueText.Text = "Подбор...";
                             _dpiEngineStatusText.Text = status;
                         })),
-                        CancellationToken.None));
+                        _shutdownCts.Token));
 
                 if (res != null && !string.IsNullOrEmpty(res.SelectedPreset))
                 {
@@ -2927,8 +2942,21 @@ namespace ApexConnect.UI
                 _isUpdatingThemeControls = false;
             }
 
-            if (_proxy.IsRunning) _proxy.Start(_config);
-            if (_tgWs.IsRunning) _tgWs.Start(_config);
+            if (_proxy.IsRunning)
+            {
+                _proxy.Stop();
+                _proxy.Start(_config);
+            }
+            if (_tgWs.IsRunning)
+            {
+                _tgWs.Stop();
+                _tgWs.Start(_config);
+            }
+            if (EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator())
+            {
+                string defaultPreset = _config.BuiltInDpiPreset;
+                Task.Run(() => { try { EmbeddedZapretEngine.Start(defaultPreset); } catch { } });
+            }
             RefreshSteamAndApexInfo();
             RefreshAdapters();
             RefreshConflictsList();
@@ -2941,8 +2969,6 @@ namespace ApexConnect.UI
         {
             try
             {
-                CleanupOnExit();
-                Program.ReleaseSingleInstanceMutex();
                 string exe = Process.GetCurrentProcess().MainModule.FileName;
                 using (Process p = Process.Start(new ProcessStartInfo
                 {
@@ -2951,6 +2977,8 @@ namespace ApexConnect.UI
                     UseShellExecute = true,
                     Verb = "runas"
                 })) { }
+                _forceRealExit = true;
+                CleanupOnExit();
                 Application.Current.Shutdown();
             }
             catch (Exception ex)
@@ -3087,7 +3115,7 @@ namespace ApexConnect.UI
                     {
                         try
                         {
-                            DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None).ConfigureAwait(false);
+                            DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
                             if (sc.AllDiscordOk && sc.YouTubeOk)
                             {
                                 _consecutiveDpiFails = 0;
@@ -3095,12 +3123,16 @@ namespace ApexConnect.UI
                             else
                             {
                                 _consecutiveDpiFails++;
-                                if (_consecutiveDpiFails >= 4)
+                                if (_consecutiveDpiFails >= 4 && !_forceRealExit && !_shutdownCts.IsCancellationRequested)
                                 {
                                     _consecutiveDpiFails = 0;
                                     LoggerService.Warn("Мониторинг: устойчивый сбой Discord/YouTube — автоматически подбираю рабочий обход Zapret...");
-                                    Task autoTask = await Dispatcher.InvokeAsync(() => RunAutoSearchDpiAsync(false));
-                                    await autoTask.ConfigureAwait(false);
+                                    if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                                    {
+                                        Task autoTask = await Dispatcher.InvokeAsync(() => RunAutoSearchDpiAsync(false));
+                                        if (autoTask != null)
+                                            await autoTask.ConfigureAwait(false);
+                                    }
                                 }
                             }
                         }
@@ -3426,7 +3458,11 @@ namespace ApexConnect.UI
 
         private void CleanupOnExit()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
+
             try { _statusTimer.Stop(); } catch { }
+            try { _shutdownCts.Cancel(); } catch { }
             try
             {
                 if (_logHandler != null)
@@ -3442,7 +3478,13 @@ namespace ApexConnect.UI
                 if (_trayIcon != null)
                 {
                     _trayIcon.Visible = false;
+                    var menu = _trayIcon.ContextMenuStrip;
+                    var ico = _trayIcon.Icon;
+                    _trayIcon.ContextMenuStrip = null;
+                    _trayIcon.Icon = null;
                     _trayIcon.Dispose();
+                    if (menu != null) { try { menu.Dispose(); } catch { } }
+                    if (ico != null) { try { ico.Dispose(); } catch { } }
                     _trayIcon = null;
                 }
             }
@@ -3456,6 +3498,7 @@ namespace ApexConnect.UI
             try { _proxy.Dispose(); } catch { }
             try { _tgWs.Dispose(); } catch { }
             try { EmbeddedZapretEngine.Stop(); } catch { }
+            try { _shutdownCts.Dispose(); } catch { }
             try
             {
                 if (_showWindowWaitHandle != null)

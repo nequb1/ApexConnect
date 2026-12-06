@@ -22,9 +22,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
-[assembly: AssemblyInformationalVersion("2")]
+[assembly: AssemblyVersion("2.5.0.0")]
+[assembly: AssemblyFileVersion("2.5.0.0")]
+[assembly: AssemblyInformationalVersion("2.5")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +194,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "2";
+        private const string AppVersion = "2.5";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -1570,6 +1570,8 @@ namespace ApexConnectInstaller
                     try { File.Copy(selfPath, targetUninst, true); } catch { }
                 }
 
+                UpdateUninstallDisplayVersion(targetDir);
+
                 if (File.Exists(targetExe))
                 {
                     using (Process p = Process.Start(new ProcessStartInfo
@@ -1583,6 +1585,27 @@ namespace ApexConnectInstaller
             catch (Exception ex)
             {
                 MessageBox.Show("Не удалось автоматически обновить ApexConnect:\n" + ex.Message, AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private static void UpdateUninstallDisplayVersion(string installDir)
+        {
+            foreach (RegistryKey hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            {
+                try
+                {
+                    using (RegistryKey key = hive.OpenSubKey(UninstallSubKey, true))
+                    {
+                        if (key == null) continue;
+                        string loc = key.GetValue("InstallLocation") as string;
+                        if (string.IsNullOrEmpty(loc) ||
+                            string.Equals(loc.TrimEnd('\\'), (installDir ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                        {
+                            key.SetValue("DisplayVersion", AppVersion, RegistryValueKind.String);
+                        }
+                    }
+                }
+                catch { }
             }
         }
 

@@ -1,24 +1,27 @@
-# ApexConnect
+# ApexConnect v2.5
 
-Полностью самостоятельное приложение с графическим интерфейсом (WPF, Windows 10/11) в одном файле (`ApexConnect.exe`) для запуска **Apex Legends (Steam)**, а также работы **YouTube, Discord и Telegram** в России без полноценного VPN и без необходимости скачивать/запускать сторонние программы (`zapret` или `TG WS Proxy`).
+Полностью самостоятельное приложение с графическим интерфейсом (WPF, Windows 10/11) в одном файле (`ApexConnect.exe`) и установщиком (`ApexConnectSetup.exe`) для запуска **Apex Legends (Steam)**, а также стабильной работы **YouTube, Discord и Telegram** без полноценного VPN и сторонних программ (`zapret` или `TG WS Proxy`).
 
-## Как это работает
-1. **Встроенный DPI-движок (`EmbeddedZapretEngine`)**:
-   - Необходимые компоненты (`winws.exe`, `WinDivert64.sys`, `cygwin1.dll`, `.bin` и списки доменов) упакованы внутрь `ApexConnect.exe` (ресурс `zapret_bundle.zip`) и при запуске автоматически распаковываются в `%LocalAppData%\ApexConnect\engine\`.
-   - Поддерживает 22 встроенных профиля Zapret (`FAKE TLS AUTO`, `ALT`, `ALT2`..`ALT13`, `SIMPLE FAKE`, `EXP`, `Standard`) для **YouTube** и **Discord** (обновления + UDP-голос) с автоматическим перебором и сменой стратегии при сбое.
-   - **Совместимость с EA Javelin Anticheat**: при запуске **Apex Legends** встроенный драйвер `WinDivert` автоматически выгружается, чтобы античит не блокировал игру, а после выхода из Apex Legends — возвращается в работу.
+## Ключевые возможности v2.5
+1. **Встроенный DPI-движок (`EmbeddedZapretEngine`) с гибридным синтезом (`HYBRID`)**:
+   - Компоненты (`winws.exe`, `WinDivert64.sys`, `cygwin1.dll`, `.bin` и списки доменов) упакованы внутрь `ApexConnect.exe` (`zapret_bundle.zip`) и распаковываются в `%LocalAppData%\ApexConnect\engine\`.
+   - 22 встроенных профиля Zapret 1.10.4 (`FAKE TLS AUTO`, `ALT`, `ALT2`..`ALT13`, `SIMPLE FAKE`, `EXP`, `Standard`) + **автоматический синтез гибридных `HYBRID`-стратегий** (объединение рабочей части для Discord и рабочей части для YouTube из разных профилей в один обход).
+   - **Защита от фризов (`WinDivert`)**: при переключении и подборе стратегий перезапускается только `winws.exe` без многократной выгрузки ядерного драйвера `WinDivert64.sys`.
+   - **Совместимость с EA Javelin Anticheat**: при запуске **Apex Legends** `WinDivert` автоматически выгружается, а после выхода из игры — возвращается в работу.
 2. **Встроенный User-Mode DPI Proxy (`TlsFragmentProxy`, `127.0.0.1:18080`)**:
    - Работает полностью в пространстве пользователя (HTTP CONNECT + SOCKS5 + `/apex.pac`) без драйверов ядра, безопасен во время работы EA Javelin.
-   - Использует DNS-over-HTTPS (Cloudflare / Google) и автоматический failover стратегий фрагментации TLS `ClientHello` / запасного пула прокси.
+   - При активном `winws` трафик YouTube/Discord автоматически разгружается напрямую через `DIRECT` в `apex.pac`, а политика браузеров отключает QUIC/Kyber (`QuicAllowed=0`, `PostQuantumKeyAgreementEnabled=0`) для стабильной загрузки видео.
+   - Использует DNS-over-HTTPS (Cloudflare / Google) и автоматический failover на пул запасных прокси и фрагментацию TLS `ClientHello`.
 3. **Встроенный Telegram WS Proxy (`TelegramWsProxy`, `127.0.0.1:1443`)**:
-   - Локальный MTProto-прокси с `dd`-секретом и поддержкой `obfuscated2` (`DC203` и классические DC).
-   - Автоматический failover между прямым WebSocket (`kws*.web.telegram.org/apiws`) и актуальными доменами Cloudflare Proxy (`cfproxy-domains.txt`) с сохранением последнего рабочего маршрута, плюс кнопка подключения Telegram Desktop в 1 клик (`tg://proxy?...`).
-4. **Диагностика узлов и управление DNS / `hosts` / Javelin**:
-   - Проверка 12 узлов (Apex/Respawn/EA/Split, Steam, YouTube, Discord, Telegram), поиск конфликтов (сторонний `WinDivert`, `GoodbyeDPI`, `Riot Vanguard`), настройка `SCHANNEL\ManualCredValidation` и восстановление EA Javelin.
+   - Локальный MTProto-прокси с поддержкой `dd`/`ee`-секретов и `obfuscated2` (`DC203` и классические DC).
+   - Автоматический failover между прямым WebSocket (`kws*.web.telegram.org/apiws`) и доменами Cloudflare Proxy (`cfproxy-domains.txt`), прогрев/автопереключение по пингу, плюс подключение Telegram Desktop в 1 клик (`tg://proxy?...`).
+4. **Диагностика, исключения Windows Defender и автообновление**:
+   - Проверка 12 узлов (Apex/Respawn/EA/Split, Steam, YouTube, Discord, Telegram), поиск конфликтов (сторонний `WinDivert`, `GoodbyeDPI`, `Riot Vanguard`), настройка `SCHANNEL\ManualCredValidation`, добавление в исключения Windows Defender и тихое автообновление с GitHub Releases.
 
 ## Сборка
-Требуется только встроенный в Windows .NET Framework 4.x (`csc.exe`):
+Требуется встроенный в Windows .NET Framework 4.x (`csc.exe`):
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
 ```
-Готовый файл со встроенной иконкой (`assets\ApexConnect.ico`) и ресурсами (`assets\zapret_bundle.zip`): `build\ApexConnect.exe`.
+Готовые артефакты: `build\ApexConnect.exe` и `build\ApexConnectSetup.exe`.
