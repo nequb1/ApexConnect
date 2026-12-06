@@ -2268,7 +2268,7 @@ namespace ApexConnect.UI
                     {
                         if (_topUpdateBtn != null) _topUpdateBtn.Content = string.Format("Загрузка {0}%", pct);
                     })),
-                    CancellationToken.None);
+                    _shutdownCts.Token);
 
                 LoggerService.Success("Обновление скачано — перезапуск ApexConnect...");
                 ForceExit();

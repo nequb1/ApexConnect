@@ -31,7 +31,6 @@ namespace ApexConnect.Services
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
-        private static readonly HttpClient DownloadHttp = CreateClient(TimeSpan.FromSeconds(120));
 
         private static HttpClient CreateClient(TimeSpan timeout)
         {
@@ -134,37 +133,73 @@ namespace ApexConnect.Services
                 Directory.CreateDirectory(updateDir);
 
             string newExe = Path.Combine(updateDir, isInstallerAsset ? "ApexConnectSetup.exe" : "ApexConnect.exe.new");
-            if (File.Exists(newExe))
-                File.Delete(newExe);
-
-            using (var resp = await DownloadHttp.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            Exception lastEx = null;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                resp.EnsureSuccessStatusCode();
-                long? total = resp.Content.Headers.ContentLength;
-                using (var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                using (var dst = new FileStream(newExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                if (ct.IsCancellationRequested)
+                    throw new OperationCanceledException(ct);
+
+                try
                 {
-                    byte[] buf = new byte[65536];
-                    long readSum = 0;
-                    int lastPct = -1;
-                    while (true)
+                    if (File.Exists(newExe))
+                        File.Delete(newExe);
+                    if (onProgress != null && attempt > 0)
+                        onProgress(0);
+
+                    using (var client = CreateClient(TimeSpan.FromSeconds(45)))
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, downloadUrl))
                     {
-                        int n = await src.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false);
-                        if (n <= 0) break;
-                        await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
-                        readSum += n;
-                        if (total.HasValue && total.Value > 0 && onProgress != null)
+                        req.Headers.ConnectionClose = true;
+                        using (var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                         {
-                            int pct = (int)Math.Min(100, (readSum * 100) / total.Value);
-                            if (pct != lastPct)
+                            resp.EnsureSuccessStatusCode();
+                            long? total = resp.Content.Headers.ContentLength;
+                            using (var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                            using (var dst = new FileStream(newExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
                             {
-                                lastPct = pct;
-                                onProgress(pct);
+                                byte[] buf = new byte[65536];
+                                long readSum = 0;
+                                int lastPct = -1;
+                                while (true)
+                                {
+                                    int n = await ReadChunkWithStallTimeoutAsync(src, buf, 8000, ct).ConfigureAwait(false);
+                                    if (n <= 0) break;
+                                    await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
+                                    readSum += n;
+                                    if (total.HasValue && total.Value > 0 && onProgress != null)
+                                    {
+                                        int pct = (int)Math.Min(100, (readSum * 100) / total.Value);
+                                        if (pct != lastPct)
+                                        {
+                                            lastPct = pct;
+                                            onProgress(pct);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+
+                    lastEx = null;
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                }
+
+                if (lastEx != null && attempt < 2)
+                {
+                    try { await Task.Delay(400, ct).ConfigureAwait(false); } catch { break; }
                 }
             }
+
+            if (lastEx != null)
+                throw lastEx;
 
             var fi = new FileInfo(newExe);
             if (!fi.Exists || fi.Length < 500 * 1024)
@@ -221,6 +256,25 @@ namespace ApexConnect.Services
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             })) { }
+        }
+
+        private static async Task<int> ReadChunkWithStallTimeoutAsync(Stream src, byte[] buf, int stallMs, CancellationToken ct)
+        {
+            Task<int> readTask = src.ReadAsync(buf, 0, buf.Length, ct);
+            using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                Task delayTask = Task.Delay(stallMs, delayCts.Token);
+                if (await Task.WhenAny(readTask, delayTask).ConfigureAwait(false) != readTask)
+                {
+                    var unused = readTask.ContinueWith(
+                        t => { var ignored = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                    ct.ThrowIfCancellationRequested();
+                    throw new TimeoutException("Таймаут загрузки обновления (поток остановился).");
+                }
+                delayCts.Cancel();
+            }
+            return await readTask.ConfigureAwait(false);
         }
 
         private static Version ParseComparableVersion(string raw)
