@@ -51,11 +51,13 @@ namespace ApexConnect.Services
 
         private static readonly string[] DefaultPresetNames =
         {
-            "YOUTUBE ULTRA (multisplit sniext+1 + ts)",
-            "YOUTUBE AUTOTTL + MD5SIG (ntc.party)",
-            "YOUTUBE AUTOTTL + DISORDER (badseq + md5sig)",
-            "YOUTUBE HOSTFAKESPLIT ULTRA (ts + dupsid)",
-            "YOUTUBE FAKE-DISORDER ULTRA (ts + badseq)",
+            "FAKE TLS AUTO ALT3 (ts)",
+            "EXP (quic + multisplit + hostfakesplit)",
+            "ALT12 (fake + multisplit + hostfakesplit)",
+            "ALT13 (hostfakesplit mail.ru)",
+            "FAKE TLS AUTO ALT2 (badseq)",
+            "ALT11 (fake + multisplit 664 + ts)",
+            "ALT (fake + fakedsplit + ts)",
             "FAKE TLS AUTO (Рекомендуемый)",
             "ALT (fake + fakedsplit + ts)",
             "ALT2 (multisplit 652 + badseq)",
@@ -224,65 +226,6 @@ namespace ApexConnect.Services
 
             var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var names = new List<string>();
-
-            var customPresets = new[]
-            {
-                new KeyValuePair<string, string>(
-                    "YOUTUBE ULTRA (multisplit sniext+1 + ts)",
-                    "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                    "--filter-udp=443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-google.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{BIN}quic_initial_www_google_com.bin\" --new " +
-                    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                    "--filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-fooling=ts --dpi-desync-repeats=8 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --new " +
-                    "--filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,sniext+1,midsld --dpi-desync-split-seqovl=681 --dpi-desync-fooling=ts,badseq --dpi-desync-badseq-increment=1000 --dpi-desync-repeats=8 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-                    "--filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1,sniext+1 --dpi-desync-fooling=ts --dpi-desync-repeats=8 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com"),
-                new KeyValuePair<string, string>(
-                    "YOUTUBE AUTOTTL + MD5SIG (ntc.party)",
-                    "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                    "--filter-udp=443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-google.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{BIN}quic_initial_www_google_com.bin\" --new " +
-                    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                    "--filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --dpi-desync-repeats=6 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --new " +
-                    "--filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-split-pos=1,sniext+1 --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --dpi-desync-repeats=6 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-                    "--filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake,multisplit --dpi-desync-split-pos=1,sniext+1 --dpi-desync-autottl=2 --dpi-desync-fooling=md5sig --dpi-desync-repeats=6 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com"),
-                new KeyValuePair<string, string>(
-                    "YOUTUBE AUTOTTL + DISORDER (badseq + md5sig)",
-                    "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                    "--filter-udp=443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-google.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{BIN}quic_initial_www_google_com.bin\" --new " +
-                    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                    "--filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1 --dpi-desync-autottl=2 --dpi-desync-fooling=badseq,md5sig --dpi-desync-repeats=6 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --new " +
-                    "--filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --ip-id=zero --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,sniext+1,midsld --dpi-desync-autottl=2 --dpi-desync-fooling=badseq,md5sig --dpi-desync-repeats=6 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-                    "--filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,sniext+1,midsld --dpi-desync-autottl=2 --dpi-desync-fooling=badseq,md5sig --dpi-desync-repeats=6 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com"),
-                new KeyValuePair<string, string>(
-                    "YOUTUBE HOSTFAKESPLIT ULTRA (ts + dupsid)",
-                    "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                    "--filter-udp=443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-google.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{BIN}quic_initial_www_google_com.bin\" --new " +
-                    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                    "--filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-fooling=ts --dpi-desync-repeats=7 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --new " +
-                    "--filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --ip-id=zero --dpi-desync=fake,hostfakesplit --dpi-desync-fooling=ts --dpi-desync-repeats=6 --dpi-desync-hostfakesplit-mod=host=www.google.com,altorder=1 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-                    "--filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake,hostfakesplit --dpi-desync-fooling=ts --dpi-desync-repeats=6 --dpi-desync-hostfakesplit-mod=host=www.google.com,altorder=1 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com"),
-                new KeyValuePair<string, string>(
-                    "YOUTUBE FAKE-DISORDER ULTRA (ts + badseq)",
-                    "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                    "--filter-udp=443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-google.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{BIN}quic_initial_www_google_com.bin\" --new " +
-                    "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{BIN}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                    "--filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-fooling=ts --dpi-desync-repeats=7 --dpi-desync-split-seqovl-pattern=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --new " +
-                    "--filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --ip-id=zero --dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,sniext+1,midsld --dpi-desync-fooling=ts,badseq --dpi-desync-badseq-increment=2 --dpi-desync-repeats=11 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com --new " +
-                    "--filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" " +
-                    "--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,sniext+1,midsld --dpi-desync-fooling=ts,badseq --dpi-desync-badseq-increment=2 --dpi-desync-repeats=11 --dpi-desync-fake-tls=\"{BIN}tls_clienthello_www_google_com.bin\" --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com")
-            };
-            foreach (var cp in customPresets)
-            {
-                dict[cp.Key] = cp.Value;
-                names.Add(cp.Key);
-            }
             string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
             if (File.Exists(presetsPath))
             {
@@ -318,6 +261,16 @@ namespace ApexConnect.Services
 
         public static bool IsRunning()
         {
+            var proc = _winwsProcess;
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                        return true;
+                }
+                catch { }
+            }
             return NetworkFixerService.IsProcessRunning("winws");
         }
 
@@ -350,34 +303,11 @@ namespace ApexConnect.Services
             }
 
             if (!string.IsNullOrEmpty(template))
-            {
-                string resolved = template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
-                // Ensure YouTube / googlevideo QUIC (UDP 443 / filter-l7=quic) is covered by winws instead of being skipped when ipset-all.txt is empty
-                string googleHostArg = "--hostlist=\"" + lists + "list-google.txt\"";
-                string[] quicTargets =
-                {
-                    "--filter-udp=443 --hostlist=\"" + lists + "list-general.txt\"",
-                    "--filter-l7=quic --hostlist=\"" + lists + "list-general.txt\""
-                };
-                foreach (string quicTarget in quicTargets)
-                {
-                    int qIdx = resolved.IndexOf(quicTarget, StringComparison.OrdinalIgnoreCase);
-                    if (qIdx >= 0)
-                    {
-                        int nextNew = resolved.IndexOf("--new", qIdx, StringComparison.OrdinalIgnoreCase);
-                        string quicBlock = nextNew > qIdx ? resolved.Substring(qIdx, nextNew - qIdx) : resolved.Substring(qIdx);
-                        if (quicBlock.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) < 0)
-                        {
-                            resolved = resolved.Substring(0, qIdx) + quicTarget + " " + googleHostArg + resolved.Substring(qIdx + quicTarget.Length);
-                        }
-                    }
-                }
-                return resolved;
-            }
+                return template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
 
             return string.Format(
                 "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist=\"{0}list-google.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
+                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
                 "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{1}quic_initial_www_google_com.bin\" --new " +
                 "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
                 "--filter-tcp=80,443,8443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
@@ -390,7 +320,9 @@ namespace ApexConnect.Services
             lock (StartLock)
             {
                 string root = EnsureExtracted();
-                Stop();
+                // Kill previous winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
+                StopProcessOnly();
+                Thread.Sleep(150);
 
                 string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
                 string bin = Path.Combine(root, "bin") + "\\";
@@ -432,7 +364,7 @@ namespace ApexConnect.Services
             }
         }
 
-        public static void Stop()
+        private static void StopProcessOnly()
         {
             try
             {
@@ -455,13 +387,15 @@ namespace ApexConnect.Services
             }
             catch { _winwsProcess = null; }
 
+            NetworkFixerService.KillProcessesByName("winws");
+        }
+
+        public static void Stop()
+        {
+            StopProcessOnly();
             if (NetworkFixerService.IsAdministrator())
             {
                 NetworkFixerService.StopAllWinDivertConflicts();
-            }
-            else
-            {
-                NetworkFixerService.KillProcessesByName("winws");
             }
         }
 
@@ -577,9 +511,24 @@ namespace ApexConnect.Services
             };
 
             string[] allPresets = BuiltInPresets;
+            string[] preferredOrder =
+            {
+                "FAKE TLS AUTO ALT3 (ts)",
+                "EXP (quic + multisplit + hostfakesplit)",
+                "ALT12 (fake + multisplit + hostfakesplit)",
+                "ALT13 (hostfakesplit mail.ru)",
+                "FAKE TLS AUTO ALT2 (badseq)",
+                "ALT11 (fake + multisplit 664 + ts)",
+                "ALT (fake + fakedsplit + ts)"
+            };
             var ordered = new List<string>();
-            if (!string.IsNullOrWhiteSpace(currentPreset))
+            if (!string.IsNullOrWhiteSpace(currentPreset) && Array.IndexOf(allPresets, currentPreset) >= 0)
                 ordered.Add(currentPreset);
+            foreach (string p in preferredOrder)
+            {
+                if (Array.IndexOf(allPresets, p) >= 0 && !ordered.Contains(p))
+                    ordered.Add(p);
+            }
             foreach (string p in allPresets)
             {
                 if (!ordered.Contains(p))

@@ -59,10 +59,10 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 6;
                                 SaveConfig(cfg);
                             }
-                            if (cfg.ConfigVersion < 7)
+                            if (cfg.ConfigVersion < 8)
                             {
-                                cfg.BuiltInDpiPreset = "YOUTUBE ULTRA (multisplit sniext+1 + ts)";
-                                cfg.ConfigVersion = 7;
+                                cfg.BuiltInDpiPreset = "FAKE TLS AUTO ALT3 (ts)";
+                                cfg.ConfigVersion = 8;
                                 SaveConfig(cfg);
                             }
                             return cfg;
@@ -80,8 +80,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 7)
-                        config.ConfigVersion = 7;
+                    if (config != null && config.ConfigVersion < 8)
+                        config.ConfigVersion = 8;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();

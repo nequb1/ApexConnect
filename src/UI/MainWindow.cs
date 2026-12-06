@@ -107,6 +107,7 @@ namespace ApexConnect.UI
         private int _procPollBusy;
         private volatile bool _cachedSteamUp;
         private volatile bool _cachedApexUp;
+        private volatile bool _cachedDpiUp;
         private DateTime _lastProcPollUtc = DateTime.MinValue;
 
         // Failover Pool Controls
@@ -3035,6 +3036,7 @@ namespace ApexConnect.UI
                     {
                         _cachedApexUp = EmbeddedZapretEngine.IsApexRunning();
                         _cachedSteamUp = NetworkFixerService.IsProcessRunning("steam");
+                        _cachedDpiUp = EmbeddedZapretEngine.IsRunning();
                     }
                     catch { }
                     finally
@@ -3045,7 +3047,7 @@ namespace ApexConnect.UI
             }
 
             bool apexUp = _cachedApexUp;
-            bool dpiUp = EmbeddedZapretEngine.IsRunning();
+            bool dpiUp = _cachedDpiUp;
 
             if (apexUp && dpiUp && _config.AutoPauseZapretForApex && Interlocked.CompareExchange(ref _dpiToggleBusy, 1, 0) == 0)
             {
@@ -3120,7 +3122,9 @@ namespace ApexConnect.UI
 
         private void RefreshLiveStatuses()
         {
-            RefreshLiveStatuses(EmbeddedZapretEngine.IsRunning());
+            bool dpiUp = EmbeddedZapretEngine.IsRunning();
+            _cachedDpiUp = dpiUp;
+            RefreshLiveStatuses(dpiUp);
         }
 
         private void RefreshLiveStatuses(bool dpiUp)
