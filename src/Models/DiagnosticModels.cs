@@ -157,7 +157,7 @@ namespace ApexConnect.Models
             UpstreamPass = "";
             FailoverProxyList = "socks5://127.0.0.1:1080\nsocks5://127.0.0.1:2080\nhttp://127.0.0.1:2081";
             EnableBuiltInDpiEngine = true;
-            BuiltInDpiPreset = "FAKE TLS AUTO ALT3 (ts)";
+            BuiltInDpiPreset = "SIMPLE FAKE (ts + google)";
             AutoSwitchDpiPreset = true;
             AutoPauseZapretForApex = false;
             AutoResumeZapretAfterApex = true;
@@ -172,7 +172,7 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 8;
+            ConfigVersion = 9;
         }
 
         public int ConfigVersion { get; set; }

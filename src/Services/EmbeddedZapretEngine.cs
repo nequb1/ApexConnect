@@ -17,6 +17,22 @@ namespace ApexConnect.Services
         public bool DiscordApiOk { get; set; }
         public bool DiscordGatewayOk { get; set; }
         public bool YouTubeOk { get; set; }
+        public bool YtWebOk { get; set; }
+        public bool YtApiOk { get; set; }
+        public bool YtVideoOk { get; set; }
+        public bool YtMediaOk { get; set; }
+        public string YouTubeDetail
+        {
+            get
+            {
+                return string.Format(
+                    "web={0},api={1},video={2},img={3}",
+                    YtWebOk ? "OK" : "FAIL",
+                    YtApiOk ? "OK" : "FAIL",
+                    YtVideoOk ? "OK" : "FAIL",
+                    YtMediaOk ? "OK" : "FAIL");
+            }
+        }
         public int Score
         {
             get { return (DiscordApiOk ? 1 : 0) + (DiscordGatewayOk ? 1 : 0) + (YouTubeOk ? 1 : 0); }
@@ -410,7 +426,7 @@ namespace ApexConnect.Services
             };
             var client = new HttpClient(handler)
             {
-                Timeout = TimeSpan.FromMilliseconds(3500)
+                Timeout = TimeSpan.FromMilliseconds(5000)
             };
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Discord/1.0");
             return client;
@@ -429,7 +445,11 @@ namespace ApexConnect.Services
             await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtMedia).ConfigureAwait(false);
             score.DiscordApiOk = tDiscordApi.Result;
             score.DiscordGatewayOk = tDiscordGw.Result;
-            score.YouTubeOk = tYtWeb.Result && tYtApi.Result && tYtVideo.Result && tYtMedia.Result;
+            score.YtWebOk = tYtWeb.Result;
+            score.YtApiOk = tYtApi.Result;
+            score.YtVideoOk = tYtVideo.Result;
+            score.YtMediaOk = tYtMedia.Result;
+            score.YouTubeOk = score.YtWebOk && score.YtApiOk && score.YtVideoOk && score.YtMediaOk;
             return score;
         }
 
@@ -473,7 +493,7 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    using (var req = new HttpRequestMessage(HttpMethod.Head, url))
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                     {
                         // Force a fresh connection per probe so preset-switching never gets false positives from pooled keep-alive sockets
                         req.Headers.ConnectionClose = true;
@@ -513,10 +533,11 @@ namespace ApexConnect.Services
             string[] allPresets = BuiltInPresets;
             string[] preferredOrder =
             {
-                "FAKE TLS AUTO ALT3 (ts)",
-                "EXP (quic + multisplit + hostfakesplit)",
+                "SIMPLE FAKE (ts + google)",
                 "ALT12 (fake + multisplit + hostfakesplit)",
                 "ALT13 (hostfakesplit mail.ru)",
+                "EXP (quic + multisplit + hostfakesplit)",
+                "FAKE TLS AUTO ALT3 (ts)",
                 "FAKE TLS AUTO ALT2 (badseq)",
                 "ALT11 (fake + multisplit 664 + ts)",
                 "ALT (fake + fakedsplit + ts)"
@@ -557,8 +578,8 @@ namespace ApexConnect.Services
                     continue;
                 }
 
-                // Wait for WinDivert filter initialization
-                await Task.Delay(1000, ct).ConfigureAwait(false);
+                // Wait for WinDivert filter and hostlist initialization
+                await Task.Delay(1200, ct).ConfigureAwait(false);
                 DpiProbeScore sc = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
 
                 LoggerService.Info(string.Format(
@@ -566,7 +587,7 @@ namespace ApexConnect.Services
                     preset,
                     sc.DiscordApiOk ? "OK" : "FAIL",
                     sc.DiscordGatewayOk ? "OK" : "FAIL",
-                    sc.YouTubeOk ? "OK" : "FAIL",
+                    sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
                     sc.Score));
 
                 if (sc.Score > bestScore.Score)

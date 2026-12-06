@@ -59,10 +59,10 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 6;
                                 SaveConfig(cfg);
                             }
-                            if (cfg.ConfigVersion < 8)
+                            if (cfg.ConfigVersion < 9)
                             {
-                                cfg.BuiltInDpiPreset = "FAKE TLS AUTO ALT3 (ts)";
-                                cfg.ConfigVersion = 8;
+                                cfg.BuiltInDpiPreset = "SIMPLE FAKE (ts + google)";
+                                cfg.ConfigVersion = 9;
                                 SaveConfig(cfg);
                             }
                             return cfg;
@@ -80,8 +80,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 8)
-                        config.ConfigVersion = 8;
+                    if (config != null && config.ConfigVersion < 9)
+                        config.ConfigVersion = 9;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();
