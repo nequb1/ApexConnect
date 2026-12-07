@@ -3251,9 +3251,12 @@ namespace ApexConnect.UI
                         sc.Score));
 
                     int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
+                    bool isDisabled = string.Equals(mode, "disabled", StringComparison.OrdinalIgnoreCase);
+                    bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (sc.AllOk)
                     {
-                        if (!anyFull || ytMs < bestYtMs)
+                        // Prefer active GooglevideoWS modes over 'disabled' when both pass 3/3 (since wssize prevents video stalls)
+                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && ytMs < bestYtMs) || (bestIsDisabled && isDisabled && ytMs < bestYtMs))
                         {
                             anyFull = true;
                             bestMode = mode;
