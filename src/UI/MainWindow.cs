@@ -2418,8 +2418,34 @@ namespace ApexConnect.UI
 
             stack.Children.Add(Theme.CreateCard(linksCard));
 
+            // Card 3: Open Source, Credits & Licenses
+            var licCard = new StackPanel();
+            licCard.Children.Add(Theme.CreateTitle("Открытый код, авторы и лицензии", 15));
+            licCard.Children.Add(Theme.CreateSubtitle(
+                "ApexConnect — открытое ПО под лицензией MIT. В работе используются компоненты и наработки проектов: " +
+                "Flowseal/zapret-discord-youtube (MIT), Flowseal/tg-ws-proxy (MIT), bol-van/zapret (MIT), basil00/WinDivert (LGPL-3.0 / GPL-2.0) и Cygwin (GPL-3.0 + exception)."));
+            licCard.Children.Add(new Border { Height = 1, Background = Theme.BorderSubtle, Margin = new Thickness(0, 6, 0, 10) });
+
+            var licRow = new WrapPanel();
+            AddActionChip(licRow, "GitHub: ApexConnect (MIT)", () => OpenExternalUrl("https://github.com/nequb1/ApexConnect"), Theme.AccentDark, true);
+            AddActionChip(licRow, "Flowseal/zapret-discord-youtube", () => OpenExternalUrl("https://github.com/Flowseal/zapret-discord-youtube"), Theme.BgInput, false);
+            AddActionChip(licRow, "Flowseal/tg-ws-proxy", () => OpenExternalUrl("https://github.com/Flowseal/tg-ws-proxy"), Theme.BgInput, false);
+            AddActionChip(licRow, "bol-van/zapret", () => OpenExternalUrl("https://github.com/bol-van/zapret"), Theme.BgInput, false);
+            AddActionChip(licRow, "basil00/WinDivert", () => OpenExternalUrl("https://github.com/basil00/WinDivert"), Theme.BgInput, false);
+            licCard.Children.Add(licRow);
+            stack.Children.Add(Theme.CreateCard(licCard));
+
             scroll.Content = stack;
             return scroll;
+        }
+
+        private static void OpenExternalUrl(string url)
+        {
+            try
+            {
+                using (Process p = Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true })) { }
+            }
+            catch { }
         }
 
         private void AddFontPresetChip(WrapPanel panel, string label, double size)
