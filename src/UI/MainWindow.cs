@@ -97,6 +97,8 @@ namespace ApexConnect.UI
         private ComboBox _cmbHybridDiscord;
         private ComboBox _cmbHybridYoutube;
         private ComboBox _cmbYoutubeWsMode;
+        private Button _btnAutoFindWs;
+        private bool _isUpdatingWsCombo;
         private CheckBox _chkAutoSwitchDpi;
         private CheckBox _chkAutoPauseDpi;
         private CheckBox _chkAutoResumeDpi;
@@ -1278,6 +1280,7 @@ namespace ApexConnect.UI
             var ytWsRow = new Grid { Margin = new Thickness(0, 2, 0, 10) };
             ytWsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             ytWsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            ytWsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var ytWsLbl = new TextBlock
             {
                 Text = "YouTube WS (фикс зависаний видео googlevideo.com):",
@@ -1286,7 +1289,7 @@ namespace ApexConnect.UI
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0)
             };
-            _cmbYoutubeWsMode = new ComboBox { Height = 32 };
+            _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
             _cmbYoutubeWsMode.Items.Add("ws-disorder (Рекомендуемый — против лагов видео)");
             _cmbYoutubeWsMode.Items.Add("ws-fake (усиленный — 5 фейков + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
@@ -1295,7 +1298,7 @@ namespace ApexConnect.UI
             _cmbYoutubeWsMode.SelectedIndex = curWs == "ws-fake" ? 1 : (curWs == "ws-disorder2" ? 2 : (curWs == "disabled" ? 3 : 0));
             _cmbYoutubeWsMode.SelectionChanged += (s, e) =>
             {
-                if (_cmbYoutubeWsMode.SelectedIndex < 0) return;
+                if (_isUpdatingWsCombo || _cmbYoutubeWsMode.SelectedIndex < 0) return;
                 string newMode = EmbeddedZapretEngine.YoutubeWsModes[Math.Min(_cmbYoutubeWsMode.SelectedIndex, EmbeddedZapretEngine.YoutubeWsModes.Length - 1)];
                 if (string.Equals(_config.YoutubeWsMode, newMode, StringComparison.OrdinalIgnoreCase))
                     return;
@@ -1305,10 +1308,15 @@ namespace ApexConnect.UI
                 LoggerService.Info("Режим YouTube WS (GooglevideoWS) изменён на: " + newMode);
                 ReloadDpiAfterListChange();
             };
+            _btnAutoFindWs = Theme.CreateButton("Автоподбор WS", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 32, 12.0);
+            _btnAutoFindWs.Click += async (s, e) => await RunAutoSearchYoutubeWsAsync();
+
             Grid.SetColumn(ytWsLbl, 0);
             Grid.SetColumn(_cmbYoutubeWsMode, 1);
+            Grid.SetColumn(_btnAutoFindWs, 2);
             ytWsRow.Children.Add(ytWsLbl);
             ytWsRow.Children.Add(_cmbYoutubeWsMode);
+            ytWsRow.Children.Add(_btnAutoFindWs);
             dpiStack.Children.Add(ytWsRow);
 
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически менять обход Zapret при сбое Discord/YouTube", _config.AutoSwitchDpiPreset);
@@ -3187,6 +3195,119 @@ namespace ApexConnect.UI
             }
         }
 
+        private async Task RunAutoSearchYoutubeWsAsync()
+        {
+            if (_isSearchingPreset) return;
+            if (!NetworkFixerService.IsAdministrator())
+            {
+                RunAdminSync(() => { });
+                return;
+            }
+            if (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning())
+            {
+                LoggerService.Warn("Apex Legends запущен — подбор YouTube WS отключён при активной автопаузе.");
+                return;
+            }
+
+            _isSearchingPreset = true;
+            if (_btnAutoFindDpi != null) _btnAutoFindDpi.IsEnabled = false;
+            if (_btnAutoFindWs != null)
+            {
+                _btnAutoFindWs.IsEnabled = false;
+                _btnAutoFindWs.Content = "Подбор WS...";
+            }
+
+            try
+            {
+                SyncConfigFromUi();
+                string preset = _config.BuiltInDpiPreset;
+                string bestMode = _config.YoutubeWsMode ?? "ws-disorder";
+                int bestYtMs = int.MaxValue;
+                bool anyFull = false;
+                int bestScoreVal = -1;
+
+                foreach (string mode in EmbeddedZapretEngine.YoutubeWsModes)
+                {
+                    if (_shutdownCts.IsCancellationRequested || EmbeddedZapretEngine.IsApexRunning())
+                        break;
+
+                    _dpiCardValueText.Text = "Подбор WS...";
+                    _dpiEngineStatusText.Text = string.Format("Проверка YouTube WS ({0})...", mode);
+
+                    DpiProbeScore sc = await Task.Run(async () =>
+                    {
+                        EmbeddedZapretEngine.SetYoutubeWsMode(mode);
+                        EmbeddedZapretEngine.Start(preset);
+                        await Task.Delay(1200, _shutdownCts.Token).ConfigureAwait(false);
+                        return await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                    });
+
+                    LoggerService.Info(string.Format(
+                        "Тест YouTube WS [{0}]: YouTube={1} ({2} мс), Discord={3} ({4}/3)",
+                        mode,
+                        sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
+                        sc.YouTubeLatencyMs,
+                        sc.AllDiscordOk ? "OK" : "FAIL",
+                        sc.Score));
+
+                    int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
+                    if (sc.AllOk)
+                    {
+                        if (!anyFull || ytMs < bestYtMs)
+                        {
+                            anyFull = true;
+                            bestMode = mode;
+                            bestYtMs = ytMs;
+                            bestScoreVal = sc.Score;
+                        }
+                    }
+                    else if (!anyFull && (sc.Score > bestScoreVal || (sc.Score == bestScoreVal && sc.YouTubeOk && ytMs < bestYtMs)))
+                    {
+                        bestMode = mode;
+                        bestYtMs = ytMs;
+                        bestScoreVal = sc.Score;
+                    }
+                }
+
+                _config.YoutubeWsMode = bestMode;
+                EmbeddedZapretEngine.SetYoutubeWsMode(bestMode);
+                LauncherService.SaveConfig(_config);
+                if (_cmbYoutubeWsMode != null)
+                {
+                    _isUpdatingWsCombo = true;
+                    try
+                    {
+                        string m = bestMode.Trim().ToLowerInvariant();
+                        _cmbYoutubeWsMode.SelectedIndex = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
+                    }
+                    finally { _isUpdatingWsCombo = false; }
+                }
+
+                await Task.Run(() =>
+                {
+                    EmbeddedZapretEngine.Start(preset);
+                    var unused = EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token);
+                });
+                LoggerService.Success(string.Format("Автоподбор YouTube WS завершён: выбран '{0}' ({1} мс).",
+                    bestMode, bestYtMs < int.MaxValue ? bestYtMs.ToString() : "—"));
+            }
+            catch (Exception ex)
+            {
+                LoggerService.Warn("Ошибка автоподбора YouTube WS: " + ex.Message);
+            }
+            finally
+            {
+                _isSearchingPreset = false;
+                if (_btnAutoFindDpi != null) _btnAutoFindDpi.IsEnabled = true;
+                if (_btnAutoFindWs != null)
+                {
+                    _btnAutoFindWs.IsEnabled = true;
+                    _btnAutoFindWs.Content = "Автоподбор WS";
+                }
+                RefreshLiveStatuses();
+            }
+        }
+
         private async Task RunAutoSearchDpiAsync(bool restartDiscordAfter)
         {
             if (_isSearchingPreset) return;
@@ -3223,9 +3344,13 @@ namespace ApexConnect.UI
                         EmbeddedZapretEngine.SetYoutubeWsMode(res.SelectedYoutubeWsMode);
                         if (_cmbYoutubeWsMode != null)
                         {
-                            string m = res.SelectedYoutubeWsMode.Trim().ToLowerInvariant();
-                            int wsIdx = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
-                            _cmbYoutubeWsMode.SelectedIndex = wsIdx;
+                            _isUpdatingWsCombo = true;
+                            try
+                            {
+                                string m = res.SelectedYoutubeWsMode.Trim().ToLowerInvariant();
+                                _cmbYoutubeWsMode.SelectedIndex = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
+                            }
+                            finally { _isUpdatingWsCombo = false; }
                         }
                     }
                     LauncherService.SaveConfig(_config);
