@@ -26,8 +26,8 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "3.0.4";
-        public const string DisplayVersion = "3.0.4";
+        public const string CurrentVersion = "3.0.5";
+        public const string DisplayVersion = "3.0.5";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));

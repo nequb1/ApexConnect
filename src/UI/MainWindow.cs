@@ -1290,8 +1290,8 @@ namespace ApexConnect.UI
                 Margin = new Thickness(0, 0, 10, 0)
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
-            _cmbYoutubeWsMode.Items.Add("ws-fake (Рекомендуемый — 5 фейков + wssize)");
-            _cmbYoutubeWsMode.Items.Add("ws-4k (1440p/4K — окно 1 МБ + 5 фейков)");
+            _cmbYoutubeWsMode.Items.Add("ws-4k (Рекомендуемый — 4K60, 16 МБ окно + Fake TLS)");
+            _cmbYoutubeWsMode.Items.Add("ws-fake (классический — 5 фейков + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder (мультисплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("disabled (выключен — без wssize)");
@@ -3371,13 +3371,13 @@ namespace ApexConnect.UI
                     {
                         LoggerService.Success(string.Format(
                             "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
-                            res.SelectedPreset, _config.YoutubeWsMode ?? "ws-fake", res.BestScore != null ? res.BestScore.Score : 0));
+                            res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k", res.BestScore != null ? res.BestScore.Score : 0));
                     }
                     else
                     {
                         LoggerService.Warn(string.Format(
                             "Автоподбор: лучший результат ({0}/3) у стратегии '{1}' [YouTube WS: {2}].",
-                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-fake"));
+                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k"));
                     }
                 }
 

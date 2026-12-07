@@ -80,6 +80,13 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 12;
                                 SaveConfig(cfg);
                             }
+                            if (cfg.ConfigVersion < 13)
+                            {
+                                // v3.0.5: ws-4k (native 16MB TCP window + wsize=1 + tcp_ts_up + fake_default_tls + 3600s ipcache) = 3x faster 4K60
+                                cfg.YoutubeWsMode = "ws-4k";
+                                cfg.ConfigVersion = 13;
+                                SaveConfig(cfg);
+                            }
                             return cfg;
                         }
                     }
@@ -95,8 +102,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 12)
-                        config.ConfigVersion = 12;
+                    if (config != null && config.ConfigVersion < 13)
+                        config.ConfigVersion = 13;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();
