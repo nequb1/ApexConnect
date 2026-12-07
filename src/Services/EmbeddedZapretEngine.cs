@@ -779,6 +779,7 @@ namespace ApexConnect.Services
                 string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
 
                 // 1. Verify the EXTERNAL fallback GGC node (mn[1]) is reachable through TSPU (local ISP GGC mn[0] masks broken strategies!)
+                string extUrl = null;
                 Match mnMatch = Regex.Match(rawUrl, "mn=([^&]+)");
                 if (mnMatch.Success)
                 {
@@ -789,8 +790,9 @@ namespace ApexConnect.Services
                         string extHost = primaryHost.Replace(mnParts[0], mnParts[1]);
                         if (!string.Equals(extHost, primaryHost, StringComparison.OrdinalIgnoreCase))
                         {
+                            extUrl = rawUrl.Replace(primaryHost, extHost);
                             bool extOk = false;
-                            for (int a = 0; a < 2 && !ct.IsCancellationRequested; a++)
+                            for (int a = 0; a < 3 && !ct.IsCancellationRequested; a++)
                             {
                                 try
                                 {
@@ -813,6 +815,10 @@ namespace ApexConnect.Services
                                     if (ct.IsCancellationRequested)
                                         return -1;
                                 }
+                                if (a < 2)
+                                {
+                                    try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { return -1; }
+                                }
                             }
                             if (!extOk)
                                 return -1;
@@ -821,13 +827,15 @@ namespace ApexConnect.Services
                 }
 
                 string url = rawUrl + "&range=0-3145727";
+                string fallbackUrl = !string.IsNullOrEmpty(extUrl) ? (extUrl + "&range=0-3145727") : null;
 
-                var sw = Stopwatch.StartNew();
                 for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
                 {
+                    string targetUrl = (attempt == 2 && !string.IsNullOrEmpty(fallbackUrl)) ? fallbackUrl : url;
                     try
                     {
-                        using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                        var sw = Stopwatch.StartNew();
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, targetUrl))
                         {
                             req.Headers.ConnectionClose = true;
                             using (var resp = await VideoProbeHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
@@ -836,10 +844,11 @@ namespace ApexConnect.Services
                                 {
                                     byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                                     sw.Stop();
-                                    if (data == null || data.Length < 500000)
-                                        return -1;
-                                    double sec = Math.Max(0.001, sw.Elapsed.TotalSeconds);
-                                    return (int)Math.Max(1, data.Length / 1024.0 / sec);
+                                    if (data != null && data.Length >= 500000)
+                                    {
+                                        double sec = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                                        return (int)Math.Max(1, data.Length / 1024.0 / sec);
+                                    }
                                 }
                             }
                         }
@@ -848,6 +857,10 @@ namespace ApexConnect.Services
                     {
                         if (ct.IsCancellationRequested)
                             return -1;
+                    }
+                    if (attempt < 2)
+                    {
+                        try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return -1; }
                     }
                 }
             }
