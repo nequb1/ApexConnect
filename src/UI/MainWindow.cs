@@ -1290,10 +1290,10 @@ namespace ApexConnect.UI
                 Margin = new Thickness(0, 0, 10, 0)
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
-            _cmbYoutubeWsMode.Items.Add("disabled (полная скорость — Рекомендуемый)");
-            _cmbYoutubeWsMode.Items.Add("ws-disorder (если видео не грузится)");
+            _cmbYoutubeWsMode.Items.Add("ws-fake (Рекомендуемый — 5 фейков + wssize)");
+            _cmbYoutubeWsMode.Items.Add("ws-disorder (мультисплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
-            _cmbYoutubeWsMode.Items.Add("ws-fake (5 фейков + wssize)");
+            _cmbYoutubeWsMode.Items.Add("disabled (выключен — без wssize)");
             _cmbYoutubeWsMode.SelectedIndex = EmbeddedZapretEngine.YoutubeWsModeIndex(_config.YoutubeWsMode);
             _cmbYoutubeWsMode.SelectionChanged += (s, e) =>
             {
@@ -3257,10 +3257,12 @@ namespace ApexConnect.UI
 
                     int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
                     bool full = sc.AllOk && kbps > 0;
+                    bool isDisabled = string.Equals(mode, "disabled", StringComparison.OrdinalIgnoreCase);
+                    bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (full)
                     {
-                        // Pick the mode with the highest real video throughput; 'disabled' is tested first and wins ties (+15% margin required)
-                        if (!anyFull || kbps > bestKbps * 1.15)
+                        // Prefer active ws-* modes over 'disabled' when both pass external GGC check (Chrome 145+ MLKEM768 requires wssize on TSPU)
+                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && kbps > bestKbps * 1.15) || (bestIsDisabled && isDisabled && kbps > bestKbps * 1.15))
                         {
                             anyFull = true;
                             bestMode = mode;
@@ -3368,13 +3370,13 @@ namespace ApexConnect.UI
                     {
                         LoggerService.Success(string.Format(
                             "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
-                            res.SelectedPreset, _config.YoutubeWsMode ?? "disabled", res.BestScore != null ? res.BestScore.Score : 0));
+                            res.SelectedPreset, _config.YoutubeWsMode ?? "ws-fake", res.BestScore != null ? res.BestScore.Score : 0));
                     }
                     else
                     {
                         LoggerService.Warn(string.Format(
                             "Автоподбор: лучший результат ({0}/3) у стратегии '{1}' [YouTube WS: {2}].",
-                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "disabled"));
+                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-fake"));
                     }
                 }
 

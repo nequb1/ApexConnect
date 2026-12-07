@@ -60,10 +60,10 @@ namespace ApexConnect.Services
         private const string ResourceName = "zapret_bundle.zip";
         private const string BundleVersion = "v2.0.0-apexconnect-5";
 
-        // 'disabled' first: GooglevideoWS (wssize_first_retry) RST-resets the first connection to every new googlevideo node
-        // and caps the TCP window — on badseq-capable ISPs this causes the endless YouTube spinner. Full-speed FAKE TLS is default.
-        public static readonly string[] YoutubeWsModes = { "disabled", "ws-disorder", "ws-disorder2", "ws-fake" };
-        public const string DefaultYoutubeWsMode = "disabled";
+        // 'ws-fake' first: Chrome 145+ forces 1800B X25519MLKEM768 ClientHello; without GooglevideoWS (wssize + fake),
+        // external googlevideo.com nodes stall (0s buffer) on TSPU. ws-fake gives ~2x faster Chrome 1080p buffering than ws-disorder.
+        public static readonly string[] YoutubeWsModes = { "ws-fake", "ws-disorder", "ws-disorder2", "disabled" };
+        public const string DefaultYoutubeWsMode = "ws-fake";
         private static volatile string _youtubeWsMode = DefaultYoutubeWsMode;
         private static volatile bool _isRestarting;
 
@@ -746,9 +746,9 @@ namespace ApexConnect.Services
         }
 
         /// <summary>
-        /// Real YouTube playback test: asks the player API for a videoplayback URL on the actual rrX---sn-*.googlevideo.com
-        /// cache node and downloads a 3 MB range over a FRESH connection (so wssize_first_retry resets and TCP-window caps are counted).
-        /// Returns throughput in KB/s, or -1 when the stream could not be fetched.
+        /// Real YouTube playback test: asks the player API for a videoplayback URL, checks that the EXTERNAL fallback
+        /// googlevideo.com node (mn[1], outside local ISP cache) responds (required for Chrome 145+ MLKEM768),
+        /// and downloads a 3 MB range. Returns throughput in KB/s, or -1 when the external node or stream fails.
         /// </summary>
         public static async Task<int> MeasureGooglevideoThroughputAsync(CancellationToken ct)
         {
@@ -770,7 +770,51 @@ namespace ApexConnect.Services
                 Match m = Regex.Match(json ?? "", "\"url\"\\s*:\\s*\"(https://[^\"]+googlevideo\\.com/videoplayback[^\"]+)\"");
                 if (!m.Success)
                     return -1;
-                string url = m.Groups[1].Value.Replace("\\u0026", "&") + "&range=0-3145727";
+                string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
+
+                // 1. Verify the EXTERNAL fallback GGC node (mn[1]) is reachable through TSPU (local ISP GGC mn[0] masks broken strategies!)
+                Match mnMatch = Regex.Match(rawUrl, "mn=([^&]+)");
+                if (mnMatch.Success)
+                {
+                    string[] mnParts = Uri.UnescapeDataString(mnMatch.Groups[1].Value).Split(',');
+                    if (mnParts.Length >= 2 && !string.Equals(mnParts[0], mnParts[1], StringComparison.OrdinalIgnoreCase))
+                    {
+                        string primaryHost = new Uri(rawUrl).Host;
+                        string extHost = primaryHost.Replace(mnParts[0], mnParts[1]);
+                        if (!string.Equals(extHost, primaryHost, StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool extOk = false;
+                            for (int a = 0; a < 2 && !ct.IsCancellationRequested; a++)
+                            {
+                                try
+                                {
+                                    using (var extReq = new HttpRequestMessage(HttpMethod.Get, "https://" + extHost + "/generate_204"))
+                                    {
+                                        extReq.Headers.ConnectionClose = true;
+                                        using (var extResp = await DirectProbeHttp.SendAsync(extReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                                        {
+                                            int code = (int)extResp.StatusCode;
+                                            if (code >= 200 && code < 500)
+                                            {
+                                                extOk = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                catch
+                                {
+                                    if (ct.IsCancellationRequested)
+                                        return -1;
+                                }
+                            }
+                            if (!extOk)
+                                return -1;
+                        }
+                    }
+                }
+
+                string url = rawUrl + "&range=0-3145727";
 
                 var sw = Stopwatch.StartNew();
                 for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
@@ -889,11 +933,11 @@ namespace ApexConnect.Services
             string[] allPresets = BuiltInPresets;
             string[] preferredOrder =
             {
-                "ALT4 (fake + multisplit + badseq 1000)",
-                "FAKE TLS AUTO (Рекомендуемый)",
-                "FAKE TLS AUTO ALT4 (v2)",
                 "ALT14 (v2)",
+                "ALT4 (fake + multisplit + badseq 1000)",
                 "SIMPLE FAKE (ts + google)",
+                "FAKE TLS AUTO ALT4 (v2)",
+                "FAKE TLS AUTO (Рекомендуемый)",
                 "ALT12 (fake + multisplit + hostfakesplit)",
                 "ALT13 (hostfakesplit mail.ru)",
                 "EXP (quic + multisplit + hostfakesplit)",

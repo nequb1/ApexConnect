@@ -72,6 +72,14 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 11;
                                 SaveConfig(cfg);
                             }
+                            if (cfg.ConfigVersion < 12)
+                            {
+                                // v3.0.2: Chrome 145+ forces 1800B X25519MLKEM768; ALT14 (v2) + ws-fake passes both local & external googlevideo.com nodes
+                                cfg.BuiltInDpiPreset = "ALT14 (v2)";
+                                cfg.YoutubeWsMode = "ws-fake";
+                                cfg.ConfigVersion = 12;
+                                SaveConfig(cfg);
+                            }
                             return cfg;
                         }
                     }
@@ -87,8 +95,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 11)
-                        config.ConfigVersion = 11;
+                    if (config != null && config.ConfigVersion < 12)
+                        config.ConfigVersion = 12;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();

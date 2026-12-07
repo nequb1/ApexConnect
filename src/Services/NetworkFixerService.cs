@@ -386,6 +386,8 @@ namespace ApexConnect.Services
                                 {
                                     key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
                                     key.SetValue("PostQuantumKeyAgreementEnabled", 0, RegistryValueKind.DWord);
+                                    key.SetValue("DnsOverHttpsMode", "automatic", RegistryValueKind.String);
+                                    key.SetValue("DnsOverHttpsTemplates", "https://1.0.0.1/dns-query{?dns}", RegistryValueKind.String);
                                 }
                             }
                         }
@@ -397,6 +399,8 @@ namespace ApexConnect.Services
                                 {
                                     key.DeleteValue("QuicAllowed", false);
                                     key.DeleteValue("PostQuantumKeyAgreementEnabled", false);
+                                    key.DeleteValue("DnsOverHttpsMode", false);
+                                    key.DeleteValue("DnsOverHttpsTemplates", false);
                                 }
                             }
                         }
