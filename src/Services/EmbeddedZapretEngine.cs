@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -59,8 +60,24 @@ namespace ApexConnect.Services
         private const string ResourceName = "zapret_bundle.zip";
         private const string BundleVersion = "v2.0.0-apexconnect-5";
 
-        public static readonly string[] YoutubeWsModes = { "ws-disorder", "ws-fake", "ws-disorder2", "disabled" };
-        private static volatile string _youtubeWsMode = "ws-disorder";
+        // 'disabled' first: GooglevideoWS (wssize_first_retry) RST-resets the first connection to every new googlevideo node
+        // and caps the TCP window — on badseq-capable ISPs this causes the endless YouTube spinner. Full-speed FAKE TLS is default.
+        public static readonly string[] YoutubeWsModes = { "disabled", "ws-disorder", "ws-disorder2", "ws-fake" };
+        public const string DefaultYoutubeWsMode = "disabled";
+        private static volatile string _youtubeWsMode = DefaultYoutubeWsMode;
+        private static volatile bool _isRestarting;
+
+        public static bool IsRestarting
+        {
+            get { return _isRestarting; }
+        }
+
+        public static int YoutubeWsModeIndex(string mode)
+        {
+            string m = (mode ?? DefaultYoutubeWsMode).Trim().ToLowerInvariant();
+            int idx = Array.IndexOf(YoutubeWsModes, m);
+            return idx >= 0 ? idx : 0;
+        }
 
         private static readonly string EngineRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -126,14 +143,14 @@ namespace ApexConnect.Services
         {
             if (string.IsNullOrWhiteSpace(mode))
             {
-                _youtubeWsMode = "ws-disorder";
+                _youtubeWsMode = DefaultYoutubeWsMode;
                 return;
             }
             string m = mode.Trim().ToLowerInvariant();
             if (Array.IndexOf(YoutubeWsModes, m) >= 0)
                 _youtubeWsMode = m;
             else
-                _youtubeWsMode = "ws-disorder";
+                _youtubeWsMode = DefaultYoutubeWsMode;
         }
 
         public static DpiProbeScore LastProbeScore
@@ -376,7 +393,7 @@ namespace ApexConnect.Services
             string lua = Path.Combine(root, "lua") + "\\";
             string ytOpts = "";
             string ytProfile = "";
-            string mode = _youtubeWsMode ?? "ws-disorder";
+            string mode = _youtubeWsMode ?? DefaultYoutubeWsMode;
 
             if (string.Equals(mode, "ws-disorder", StringComparison.OrdinalIgnoreCase))
             {
@@ -550,10 +567,26 @@ namespace ApexConnect.Services
         {
             lock (StartLock)
             {
+                _isRestarting = true;
+                try
+                {
+                    StartCore(presetName);
+                }
+                finally
+                {
+                    _isRestarting = false;
+                }
+            }
+        }
+
+        private static void StartCore(string presetName)
+        {
+            {
                 string root = EnsureExtracted();
                 // Kill previous winws2.exe/winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
                 StopProcessOnly();
-                Thread.Sleep(150);
+                // cygwin1.dll shared memory needs ~300ms to tear down, otherwise winws2 dies with 0xC0000142
+                Thread.Sleep(300);
 
                 string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
                 string bin = Path.Combine(root, "bin") + "\\";
@@ -578,18 +611,30 @@ namespace ApexConnect.Services
                 if (!isAdmin)
                     psi.Verb = "runas";
 
-                _winwsProcess = Process.Start(psi);
-                if (_winwsProcess != null)
+                const int maxAttempts = 3;
+                for (int attempt = 1; attempt <= maxAttempts; attempt++)
                 {
+                    _winwsProcess = Process.Start(psi);
+                    if (_winwsProcess == null)
+                        break;
                     _winwsProcess.WaitForExit(250);
-                    if (_winwsProcess.HasExited)
+                    if (!_winwsProcess.HasExited)
+                        break;
+
+                    int exitCode = _winwsProcess.ExitCode;
+                    try { _winwsProcess.Dispose(); } catch { }
+                    _winwsProcess = null;
+                    // 0xC0000142 (-1073741502) = cygwin DLL init failure after a too-fast restart: retry after a pause
+                    bool transient = exitCode == -1073741502;
+                    if (attempt < maxAttempts && transient)
                     {
-                        int exitCode = _winwsProcess.ExitCode;
-                        try { _winwsProcess.Dispose(); } catch { }
-                        _winwsProcess = null;
-                        LoggerService.Warn(string.Format("winws.exe завершился сразу после запуска (код {0}) для стратегии: {1}", exitCode, resolvedName));
-                        throw new InvalidOperationException("DPI-движок завершился сразу после запуска (код " + exitCode + ").");
+                        LoggerService.Info(string.Format("winws2 не успел перезапуститься (код {0}), повтор {1}/{2}...", exitCode, attempt + 1, maxAttempts));
+                        NetworkFixerService.KillProcessesByName("winws2", "winws");
+                        Thread.Sleep(400);
+                        continue;
                     }
+                    LoggerService.Warn(string.Format("winws.exe завершился сразу после запуска (код {0}) для стратегии: {1}", exitCode, resolvedName));
+                    throw new InvalidOperationException("DPI-движок завершился сразу после запуска (код " + exitCode + ").");
                 }
 
                 _activePresetName = resolvedName;
@@ -685,6 +730,81 @@ namespace ApexConnect.Services
             return score;
         }
 
+        private static readonly HttpClient VideoProbeHttp = CreateVideoProbeClient();
+
+        private static HttpClient CreateVideoProbeClient()
+        {
+            var handler = new HttpClientHandler
+            {
+                UseProxy = false,
+                AllowAutoRedirect = true,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            };
+            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)");
+            return client;
+        }
+
+        /// <summary>
+        /// Real YouTube playback test: asks the player API for a videoplayback URL on the actual rrX---sn-*.googlevideo.com
+        /// cache node and downloads a 3 MB range over a FRESH connection (so wssize_first_retry resets and TCP-window caps are counted).
+        /// Returns throughput in KB/s, or -1 when the stream could not be fetched.
+        /// </summary>
+        public static async Task<int> MeasureGooglevideoThroughputAsync(CancellationToken ct)
+        {
+            try
+            {
+                const string body = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"aqz-KE-bpKQ\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+                string json;
+                using (var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
+                {
+                    req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                    using (var resp = await VideoProbeHttp.SendAsync(req, ct).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                            return -1;
+                        json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    }
+                }
+
+                Match m = Regex.Match(json ?? "", "\"url\"\\s*:\\s*\"(https://[^\"]+googlevideo\\.com/videoplayback[^\"]+)\"");
+                if (!m.Success)
+                    return -1;
+                string url = m.Groups[1].Value.Replace("\\u0026", "&") + "&range=0-3145727";
+
+                var sw = Stopwatch.StartNew();
+                for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
+                {
+                    try
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                        {
+                            req.Headers.ConnectionClose = true;
+                            using (var resp = await VideoProbeHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
+                            {
+                                if ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300)
+                                {
+                                    byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                    sw.Stop();
+                                    if (data == null || data.Length < 500000)
+                                        return -1;
+                                    double sec = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                                    return (int)Math.Max(1, data.Length / 1024.0 / sec);
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        if (ct.IsCancellationRequested)
+                            return -1;
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
         private static async Task<bool> ProbeBodyDownloadAsync(HttpClient http, string url, int minBytes, CancellationToken ct)
         {
             for (int attempt = 0; attempt < 2; attempt++)
@@ -757,7 +877,7 @@ namespace ApexConnect.Services
             Action<string> onAttemptPreset,
             CancellationToken ct)
         {
-            string initialWsMode = _youtubeWsMode ?? "ws-disorder";
+            string initialWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
             var result = new PresetAutoSearchResult
             {
                 FoundFull = false,

@@ -1290,12 +1290,11 @@ namespace ApexConnect.UI
                 Margin = new Thickness(0, 0, 10, 0)
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
-            _cmbYoutubeWsMode.Items.Add("ws-disorder (Рекомендуемый — против лагов видео)");
-            _cmbYoutubeWsMode.Items.Add("ws-fake (усиленный — 5 фейков + wssize)");
+            _cmbYoutubeWsMode.Items.Add("disabled (полная скорость — Рекомендуемый)");
+            _cmbYoutubeWsMode.Items.Add("ws-disorder (если видео не грузится)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
-            _cmbYoutubeWsMode.Items.Add("disabled (выключен)");
-            string curWs = (_config.YoutubeWsMode ?? "ws-disorder").Trim().ToLowerInvariant();
-            _cmbYoutubeWsMode.SelectedIndex = curWs == "ws-fake" ? 1 : (curWs == "ws-disorder2" ? 2 : (curWs == "disabled" ? 3 : 0));
+            _cmbYoutubeWsMode.Items.Add("ws-fake (5 фейков + wssize)");
+            _cmbYoutubeWsMode.SelectedIndex = EmbeddedZapretEngine.YoutubeWsModeIndex(_config.YoutubeWsMode);
             _cmbYoutubeWsMode.SelectionChanged += (s, e) =>
             {
                 if (_isUpdatingWsCombo || _cmbYoutubeWsMode.SelectedIndex < 0) return;
@@ -3221,8 +3220,9 @@ namespace ApexConnect.UI
             {
                 SyncConfigFromUi();
                 string preset = _config.BuiltInDpiPreset;
-                string bestMode = _config.YoutubeWsMode ?? "ws-disorder";
+                string bestMode = _config.YoutubeWsMode ?? EmbeddedZapretEngine.DefaultYoutubeWsMode;
                 int bestYtMs = int.MaxValue;
+                int bestKbps = -1;
                 bool anyFull = false;
                 int bestScoreVal = -1;
 
@@ -3234,39 +3234,45 @@ namespace ApexConnect.UI
                     _dpiCardValueText.Text = "Подбор WS...";
                     _dpiEngineStatusText.Text = string.Format("Проверка YouTube WS ({0})...", mode);
 
+                    int kbps = -1;
                     DpiProbeScore sc = await Task.Run(async () =>
                     {
                         EmbeddedZapretEngine.SetYoutubeWsMode(mode);
                         EmbeddedZapretEngine.Start(preset);
                         await Task.Delay(1200, _shutdownCts.Token).ConfigureAwait(false);
-                        return await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                        DpiProbeScore s = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
+                        // Real playback test on the actual rrX---sn-*.googlevideo.com node (3 MB on a fresh connection)
+                        kbps = await EmbeddedZapretEngine.MeasureGooglevideoThroughputAsync(_shutdownCts.Token).ConfigureAwait(false);
+                        return s;
                     });
 
                     LoggerService.Info(string.Format(
-                        "Тест YouTube WS [{0}]: YouTube={1} ({2} мс), Discord={3} ({4}/3)",
+                        "Тест YouTube WS [{0}]: YouTube={1} ({2} мс), видеопоток={3}, Discord={4} ({5}/3)",
                         mode,
                         sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
                         sc.YouTubeLatencyMs,
+                        kbps > 0 ? (kbps / 1024.0).ToString("0.0") + " МБ/с" : "FAIL",
                         sc.AllDiscordOk ? "OK" : "FAIL",
                         sc.Score));
 
                     int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
-                    bool isDisabled = string.Equals(mode, "disabled", StringComparison.OrdinalIgnoreCase);
-                    bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
-                    if (sc.AllOk)
+                    bool full = sc.AllOk && kbps > 0;
+                    if (full)
                     {
-                        // Prefer active GooglevideoWS modes over 'disabled' when both pass 3/3 (since wssize prevents video stalls)
-                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && ytMs < bestYtMs) || (bestIsDisabled && isDisabled && ytMs < bestYtMs))
+                        // Pick the mode with the highest real video throughput; 'disabled' is tested first and wins ties (+15% margin required)
+                        if (!anyFull || kbps > bestKbps * 1.15)
                         {
                             anyFull = true;
                             bestMode = mode;
+                            bestKbps = kbps;
                             bestYtMs = ytMs;
                             bestScoreVal = sc.Score;
                         }
                     }
-                    else if (!anyFull && (sc.Score > bestScoreVal || (sc.Score == bestScoreVal && sc.YouTubeOk && ytMs < bestYtMs)))
+                    else if (!anyFull && (sc.Score > bestScoreVal || (sc.Score == bestScoreVal && kbps > bestKbps)))
                     {
                         bestMode = mode;
+                        bestKbps = kbps;
                         bestYtMs = ytMs;
                         bestScoreVal = sc.Score;
                     }
@@ -3280,8 +3286,7 @@ namespace ApexConnect.UI
                     _isUpdatingWsCombo = true;
                     try
                     {
-                        string m = bestMode.Trim().ToLowerInvariant();
-                        _cmbYoutubeWsMode.SelectedIndex = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
+                        _cmbYoutubeWsMode.SelectedIndex = EmbeddedZapretEngine.YoutubeWsModeIndex(bestMode);
                     }
                     finally { _isUpdatingWsCombo = false; }
                 }
@@ -3291,8 +3296,9 @@ namespace ApexConnect.UI
                     EmbeddedZapretEngine.Start(preset);
                     var unused = EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token);
                 });
-                LoggerService.Success(string.Format("Автоподбор YouTube WS завершён: выбран '{0}' ({1} мс).",
-                    bestMode, bestYtMs < int.MaxValue ? bestYtMs.ToString() : "—"));
+                LoggerService.Success(string.Format("Автоподбор YouTube WS завершён: выбран '{0}' ({1} мс, видеопоток {2}).",
+                    bestMode, bestYtMs < int.MaxValue ? bestYtMs.ToString() : "—",
+                    bestKbps > 0 ? (bestKbps / 1024.0).ToString("0.0") + " МБ/с" : "—"));
             }
             catch (Exception ex)
             {
@@ -3350,8 +3356,7 @@ namespace ApexConnect.UI
                             _isUpdatingWsCombo = true;
                             try
                             {
-                                string m = res.SelectedYoutubeWsMode.Trim().ToLowerInvariant();
-                                _cmbYoutubeWsMode.SelectedIndex = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
+                                _cmbYoutubeWsMode.SelectedIndex = EmbeddedZapretEngine.YoutubeWsModeIndex(res.SelectedYoutubeWsMode);
                             }
                             finally { _isUpdatingWsCombo = false; }
                         }
@@ -3363,13 +3368,13 @@ namespace ApexConnect.UI
                     {
                         LoggerService.Success(string.Format(
                             "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
-                            res.SelectedPreset, _config.YoutubeWsMode ?? "ws-disorder", res.BestScore != null ? res.BestScore.Score : 0));
+                            res.SelectedPreset, _config.YoutubeWsMode ?? "disabled", res.BestScore != null ? res.BestScore.Score : 0));
                     }
                     else
                     {
                         LoggerService.Warn(string.Format(
                             "Автоподбор: лучший результат ({0}/3) у стратегии '{1}' [YouTube WS: {2}].",
-                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-disorder"));
+                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "disabled"));
                     }
                 }
 

@@ -65,6 +65,13 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 10;
                                 SaveConfig(cfg);
                             }
+                            if (cfg.ConfigVersion < 11)
+                            {
+                                // v3.0.1: GooglevideoWS (wssize + first-retry RST) caused YouTube spinner; full-speed FAKE TLS by default
+                                cfg.YoutubeWsMode = "disabled";
+                                cfg.ConfigVersion = 11;
+                                SaveConfig(cfg);
+                            }
                             return cfg;
                         }
                     }
@@ -80,8 +87,8 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 10)
-                        config.ConfigVersion = 10;
+                    if (config != null && config.ConfigVersion < 11)
+                        config.ConfigVersion = 11;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();

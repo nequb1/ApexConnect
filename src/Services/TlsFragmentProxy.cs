@@ -543,7 +543,8 @@ namespace ApexConnect.Services
         private List<string> GetPacDomains()
         {
             var domains = new List<string>();
-            bool offloadedToWinws = EmbeddedZapretEngine.IsRunning() && !_config.UseUpstreamProxy;
+            // Also treat a winws2 restart window as offloaded, so Chrome never caches a PAC that sends googlevideo.com into the slow user-mode proxy
+            bool offloadedToWinws = (EmbeddedZapretEngine.IsRunning() || EmbeddedZapretEngine.IsRestarting) && !_config.UseUpstreamProxy;
             if (_config.EnableApex) domains.AddRange(ApexDomains);
             if (!offloadedToWinws)
             {

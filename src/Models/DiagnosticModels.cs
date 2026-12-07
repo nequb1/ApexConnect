@@ -158,7 +158,7 @@ namespace ApexConnect.Models
             FailoverProxyList = "socks5://127.0.0.1:1080\nsocks5://127.0.0.1:2080\nhttp://127.0.0.1:2081";
             EnableBuiltInDpiEngine = true;
             BuiltInDpiPreset = "HYBRID: ALT4 (fake + multisplit + badseq 1000) || FAKE TLS AUTO (Рекомендуемый)";
-            YoutubeWsMode = "ws-disorder";
+            YoutubeWsMode = "disabled";
             AutoSwitchDpiPreset = true;
             AutoPauseZapretForApex = false;
             AutoResumeZapretAfterApex = true;
@@ -173,7 +173,7 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 10;
+            ConfigVersion = 11;
         }
 
         public int ConfigVersion { get; set; }
