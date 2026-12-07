@@ -59,30 +59,9 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 6;
                                 SaveConfig(cfg);
                             }
-                            if (cfg.ConfigVersion < 10)
-                            {
-                                cfg.BuiltInDpiPreset = "HYBRID: ALT4 (fake + multisplit + badseq 1000) || FAKE TLS AUTO (Рекомендуемый)";
-                                cfg.ConfigVersion = 10;
-                                SaveConfig(cfg);
-                            }
-                            if (cfg.ConfigVersion < 11)
-                            {
-                                // v3.0.1: GooglevideoWS (wssize + first-retry RST) caused YouTube spinner; full-speed FAKE TLS by default
-                                cfg.YoutubeWsMode = "disabled";
-                                cfg.ConfigVersion = 11;
-                                SaveConfig(cfg);
-                            }
-                            if (cfg.ConfigVersion < 12)
-                            {
-                                // v3.0.2: Chrome 145+ forces 1800B X25519MLKEM768; ALT14 (v2) + ws-fake passes both local & external googlevideo.com nodes
-                                cfg.BuiltInDpiPreset = "ALT14 (v2)";
-                                cfg.YoutubeWsMode = "ws-fake";
-                                cfg.ConfigVersion = 12;
-                                SaveConfig(cfg);
-                            }
                             if (cfg.ConfigVersion < 13)
                             {
-                                // v3.0.5: ws-4k (native 16MB TCP window + wsize=1 + tcp_ts_up + fake_default_tls + 3600s ipcache) = 3x faster 4K60
+                                cfg.BuiltInDpiPreset = "ALT14 (v2)";
                                 cfg.YoutubeWsMode = "ws-4k";
                                 cfg.ConfigVersion = 13;
                                 SaveConfig(cfg);

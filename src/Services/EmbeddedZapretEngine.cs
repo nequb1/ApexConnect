@@ -403,7 +403,7 @@ namespace ApexConnect.Services
             else if (string.Equals(mode, "ws-fake", StringComparison.OrdinalIgnoreCase))
             {
                 ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=3600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-4k", StringComparison.OrdinalIgnoreCase))
             {
