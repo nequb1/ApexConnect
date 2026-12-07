@@ -3217,20 +3217,31 @@ namespace ApexConnect.UI
                 if (res != null && !string.IsNullOrEmpty(res.SelectedPreset))
                 {
                     _config.BuiltInDpiPreset = res.SelectedPreset;
+                    if (!string.IsNullOrEmpty(res.SelectedYoutubeWsMode))
+                    {
+                        _config.YoutubeWsMode = res.SelectedYoutubeWsMode;
+                        EmbeddedZapretEngine.SetYoutubeWsMode(res.SelectedYoutubeWsMode);
+                        if (_cmbYoutubeWsMode != null)
+                        {
+                            string m = res.SelectedYoutubeWsMode.Trim().ToLowerInvariant();
+                            int wsIdx = m == "ws-fake" ? 1 : (m == "ws-disorder2" ? 2 : (m == "disabled" ? 3 : 0));
+                            _cmbYoutubeWsMode.SelectedIndex = wsIdx;
+                        }
+                    }
                     LauncherService.SaveConfig(_config);
                     SelectDpiPresetInCombo(res.SelectedPreset);
 
                     if (res.FoundFull)
                     {
                         LoggerService.Success(string.Format(
-                            "Автоподбор завершён: выбрана рабочая стратегия '{0}' ({1}/3).",
-                            res.SelectedPreset, res.BestScore != null ? res.BestScore.Score : 0));
+                            "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
+                            res.SelectedPreset, _config.YoutubeWsMode ?? "ws-disorder", res.BestScore != null ? res.BestScore.Score : 0));
                     }
                     else
                     {
                         LoggerService.Warn(string.Format(
-                            "Автоподбор: лучший результат ({0}/3) у стратегии '{1}'.",
-                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset));
+                            "Автоподбор: лучший результат ({0}/3) у стратегии '{1}' [YouTube WS: {2}].",
+                            res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-disorder"));
                     }
                 }
 

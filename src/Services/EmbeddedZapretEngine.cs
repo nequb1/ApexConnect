@@ -48,6 +48,7 @@ namespace ApexConnect.Services
     {
         public bool FoundFull { get; set; }
         public string SelectedPreset { get; set; }
+        public string SelectedYoutubeWsMode { get; set; }
         public DpiProbeScore BestScore { get; set; }
     }
 
@@ -76,35 +77,30 @@ namespace ApexConnect.Services
 
         private static readonly string[] DefaultPresetNames =
         {
-            "FAKE TLS AUTO ALT3 (ts)",
-            "EXP (quic + multisplit + hostfakesplit)",
-            "ALT12 (fake + multisplit + hostfakesplit)",
-            "ALT13 (hostfakesplit mail.ru)",
-            "FAKE TLS AUTO ALT2 (badseq)",
-            "ALT11 (fake + multisplit 664 + ts)",
-            "ALT (fake + fakedsplit + ts)",
             "FAKE TLS AUTO (Рекомендуемый)",
-            "ALT (fake + fakedsplit + ts)",
-            "ALT2 (multisplit 652 + badseq)",
-            "ALT5 (syndata + multidisorder)",
-            "ALT6 (multisplit 681)",
-            "ALT7 (multisplit sniext+1 + syndata)",
-            "ALT11 (fake + multisplit 664 + ts)",
-            "FAKE TLS AUTO ALT2 (badseq)",
+            "FAKE TLS AUTO ALT4 (v2)",
             "FAKE TLS AUTO ALT3 (ts)",
+            "FAKE TLS AUTO ALT2 (badseq)",
             "FAKE TLS AUTO ALT (fakedsplit + badseq)",
-            "Standard (general — multisplit 568)",
-            "ALT3 (hostfakesplit ya.ru)",
             "ALT4 (fake + multisplit + badseq 1000)",
-            "ALT8 (fake + badseq 2)",
-            "ALT9 (hostfakesplit ozon.ru)",
-            "ALT10 (fake + ts)",
+            "ALT14 (v2)",
             "ALT12 (fake + multisplit + hostfakesplit)",
             "ALT13 (hostfakesplit mail.ru)",
+            "ALT11 (fake + multisplit 664 + ts)",
+            "ALT (fake + fakedsplit + ts)",
+            "EXP (quic + multisplit + hostfakesplit)",
             "SIMPLE FAKE (ts + google)",
             "SIMPLE FAKE ALT (badseq 2)",
             "SIMPLE FAKE ALT2 (ts + stun2)",
-            "EXP (quic + multisplit + hostfakesplit)"
+            "Standard (general — multisplit 568)",
+            "ALT2 (multisplit 652 + badseq)",
+            "ALT3 (hostfakesplit ya.ru)",
+            "ALT5 (syndata + multidisorder)",
+            "ALT6 (multisplit 681)",
+            "ALT7 (multisplit sniext+1 + syndata)",
+            "ALT8 (fake + badseq 2)",
+            "ALT9 (hostfakesplit ozon.ru)",
+            "ALT10 (fake + ts)"
         };
 
         public static string[] BuiltInPresets
@@ -429,14 +425,18 @@ namespace ApexConnect.Services
             if (!string.IsNullOrEmpty(template))
                 return ResolveTemplatePlaceholders(template, bin, lists);
 
-            return string.Format(
-                "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
-                "--filter-udp=443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
-                "--dpi-desync=fake --dpi-desync-repeats=11 --dpi-desync-fake-quic=\"{1}quic_initial_www_google_com.bin\" --new " +
-                "--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun --dpi-desync=fake --dpi-desync-fake-discord=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-fake-stun=\"{1}ACTIVE_DISCORD_UDP.bin\" --dpi-desync-repeats=6 --new " +
-                "--filter-tcp=80,443,8443 --hostlist=\"{0}list-general.txt\" --hostlist-exclude=\"{0}list-exclude.txt\" --ipset-exclude=\"{0}ipset-exclude.txt\" " +
-                "--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-repeats=11 --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=! --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com",
-                lists, bin);
+            string fallback =
+                "--wf-tcp-out=80,443,2053,2083,2087,2096,8443,12 --wf-udp-out=443,19294-19344,50000-50100,12 {YT_WS_OPTS} " +
+                "--blob=zero4:0x00000000 --lua-init=@\"{LUA}blobs.lua\" --lua-init=@\"{LUA}zapret-lib.lua\" --lua-init=@\"{LUA}zapret-antidpi.lua\" " +
+                "--template=i --ipset-exclude=\"{LISTS}ipset-exclude.txt\" --ipset-exclude=\"{LISTS}ipset-exclude-user.txt\" --new " +
+                "--template=h --hostlist-exclude=\"{LISTS}list-exclude.txt\" --hostlist-exclude=\"{LISTS}list-exclude-user.txt\" --import=i --new " +
+                "{YT_WS_PROFILE} --name=\"Youtube\" --filter-tcp=443 --hostlist=\"{LISTS}list-google.txt\" --payload=tls_client_hello " +
+                "--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11 " +
+                "--lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11 " +
+                "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new " +
+                "--name=\"Domain TLS\" --filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --import=h " +
+                "--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multisplit:pos=1";
+            return ResolveTemplatePlaceholders(fallback, bin, lists);
         }
 
         private static string GetPresetTemplate(string presetName)
@@ -487,6 +487,37 @@ namespace ApexConnect.Services
 
             var discordBlocks = new List<string>(
                 discordTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries));
+            if (discordBlocks.Count == 0)
+                return null;
+
+            // Ensure any global --blob=... or --lua-init=... required by youtubePreset exist in discordBlocks[0]
+            string ytHead = ytBlocks[0];
+            foreach (string token in ytHead.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (token.StartsWith("--blob=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int colon = token.IndexOf(':', 7);
+                    string blobKey = colon > 7 ? token.Substring(0, colon + 1) : token;
+                    if (discordBlocks[0].IndexOf(blobKey, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        int luaIdx = discordBlocks[0].IndexOf("--lua-init=", StringComparison.OrdinalIgnoreCase);
+                        discordBlocks[0] = luaIdx > 0
+                            ? discordBlocks[0].Insert(luaIdx, token + " ")
+                            : (discordBlocks[0] + " " + token);
+                    }
+                }
+                else if (token.StartsWith("--lua-init=", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (discordBlocks[0].IndexOf(token, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        int tplIdx = discordBlocks[0].IndexOf("--template=", StringComparison.OrdinalIgnoreCase);
+                        discordBlocks[0] = tplIdx > 0
+                            ? discordBlocks[0].Insert(tplIdx, token + " ")
+                            : (discordBlocks[0] + " " + token);
+                    }
+                }
+            }
+
             bool replaced = false;
             for (int i = 0; i < discordBlocks.Count; i++)
             {
@@ -726,10 +757,12 @@ namespace ApexConnect.Services
             Action<string> onAttemptPreset,
             CancellationToken ct)
         {
+            string initialWsMode = _youtubeWsMode ?? "ws-disorder";
             var result = new PresetAutoSearchResult
             {
                 FoundFull = false,
                 SelectedPreset = currentPreset,
+                SelectedYoutubeWsMode = initialWsMode,
                 BestScore = new DpiProbeScore()
             };
 
@@ -738,6 +771,8 @@ namespace ApexConnect.Services
             {
                 "ALT4 (fake + multisplit + badseq 1000)",
                 "FAKE TLS AUTO (Рекомендуемый)",
+                "FAKE TLS AUTO ALT4 (v2)",
+                "ALT14 (v2)",
                 "SIMPLE FAKE (ts + google)",
                 "ALT12 (fake + multisplit + hostfakesplit)",
                 "ALT13 (hostfakesplit mail.ru)",
@@ -763,6 +798,7 @@ namespace ApexConnect.Services
             }
 
             string bestPreset = ordered[0];
+            string bestWsMode = initialWsMode;
             DpiProbeScore bestScore = new DpiProbeScore();
             string firstDiscordOkPreset = null;
             string firstYouTubeOkPreset = null;
@@ -774,6 +810,7 @@ namespace ApexConnect.Services
                     break;
 
                 string preset = ordered[i];
+                SetYoutubeWsMode(initialWsMode);
                 if (onAttemptPreset != null)
                     onAttemptPreset(string.Format("Проверка ({0}/{1}): {2}", i + 1, ordered.Count, preset));
 
@@ -787,13 +824,13 @@ namespace ApexConnect.Services
                     continue;
                 }
 
-                // Wait for WinDivert filter and hostlist initialization
                 await Task.Delay(1200, ct).ConfigureAwait(false);
                 DpiProbeScore sc = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
 
                 LoggerService.Info(string.Format(
-                    "Тест стратегии [{0}]: Discord API={1}, Discord GW={2}, YouTube={3} ({4}/3)",
+                    "Тест стратегии [{0} | {1}]: Discord API={2}, Discord GW={3}, YouTube={4} ({5}/3)",
                     preset,
+                    _youtubeWsMode,
                     sc.DiscordApiOk ? "OK" : "FAIL",
                     sc.DiscordGatewayOk ? "OK" : "FAIL",
                     sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
@@ -803,14 +840,40 @@ namespace ApexConnect.Services
                 {
                     bestScore = sc;
                     bestPreset = preset;
+                    bestWsMode = _youtubeWsMode;
                 }
 
                 if (sc.AllOk)
                 {
                     result.FoundFull = true;
                     result.SelectedPreset = preset;
+                    result.SelectedYoutubeWsMode = _youtubeWsMode;
                     result.BestScore = sc;
                     return result;
+                }
+
+                // If current preset (i == 0) already unlocks Discord, immediately cycle alternative YouTube WS modes (ws-fake / ws-disorder2 / disabled)
+                if (i == 0 && sc.AllDiscordOk && !sc.YouTubeOk)
+                {
+                    DpiProbeScore wsBest = await TryAlternativeYoutubeWsModesAsync(preset, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                    if (wsBest != null)
+                    {
+                        if (wsBest.Score > bestScore.Score)
+                        {
+                            bestScore = wsBest;
+                            bestPreset = preset;
+                            bestWsMode = _youtubeWsMode;
+                        }
+                        if (wsBest.AllOk)
+                        {
+                            result.FoundFull = true;
+                            result.SelectedPreset = preset;
+                            result.SelectedYoutubeWsMode = _youtubeWsMode;
+                            result.BestScore = wsBest;
+                            return result;
+                        }
+                    }
+                    SetYoutubeWsMode(initialWsMode);
                 }
 
                 if (firstDiscordOkPreset == null && sc.AllDiscordOk && !preset.StartsWith(HybridPrefix, StringComparison.OrdinalIgnoreCase))
@@ -825,6 +888,7 @@ namespace ApexConnect.Services
                     string hybridName = HybridPrefix + firstDiscordOkPreset + HybridSeparator + firstYouTubeOkPreset;
                     if (testedHybrids.Add(hybridName))
                     {
+                        SetYoutubeWsMode(initialWsMode);
                         if (onAttemptPreset != null)
                             onAttemptPreset("Проверка гибрида Discord + YouTube...");
                         try
@@ -833,8 +897,9 @@ namespace ApexConnect.Services
                             await Task.Delay(1200, ct).ConfigureAwait(false);
                             DpiProbeScore hScore = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
                             LoggerService.Info(string.Format(
-                                "Тест гибрида [{0}]: Discord API={1}, Discord GW={2}, YouTube={3} ({4}/3)",
+                                "Тест гибрида [{0} | {1}]: Discord API={2}, Discord GW={3}, YouTube={4} ({5}/3)",
                                 hybridName,
+                                _youtubeWsMode,
                                 hScore.DiscordApiOk ? "OK" : "FAIL",
                                 hScore.DiscordGatewayOk ? "OK" : "FAIL",
                                 hScore.YouTubeOk ? "OK" : "FAIL (" + hScore.YouTubeDetail + ")",
@@ -844,13 +909,27 @@ namespace ApexConnect.Services
                             {
                                 bestScore = hScore;
                                 bestPreset = hybridName;
+                                bestWsMode = _youtubeWsMode;
                             }
                             if (hScore.AllOk)
                             {
                                 result.FoundFull = true;
                                 result.SelectedPreset = hybridName;
+                                result.SelectedYoutubeWsMode = _youtubeWsMode;
                                 result.BestScore = hScore;
                                 return result;
+                            }
+                            if (hScore.AllDiscordOk && !hScore.YouTubeOk)
+                            {
+                                DpiProbeScore hWs = await TryAlternativeYoutubeWsModesAsync(hybridName, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                                if (hWs != null && hWs.AllOk)
+                                {
+                                    result.FoundFull = true;
+                                    result.SelectedPreset = hybridName;
+                                    result.SelectedYoutubeWsMode = _youtubeWsMode;
+                                    result.BestScore = hWs;
+                                    return result;
+                                }
                             }
                         }
                         catch (Exception hex)
@@ -861,10 +940,26 @@ namespace ApexConnect.Services
                 }
             }
 
+            // Final pass: if Discord worked on bestPreset but YouTube didn't, cycle all YouTube WS modes on bestPreset
+            if (!ct.IsCancellationRequested && !IsApexRunning() && bestScore.AllDiscordOk && !bestScore.YouTubeOk)
+            {
+                DpiProbeScore finalWs = await TryAlternativeYoutubeWsModesAsync(bestPreset, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                if (finalWs != null && finalWs.AllOk)
+                {
+                    result.FoundFull = true;
+                    result.SelectedPreset = bestPreset;
+                    result.SelectedYoutubeWsMode = _youtubeWsMode;
+                    result.BestScore = finalWs;
+                    return result;
+                }
+            }
+
             // Apply best partial strategy if any worked, otherwise restore caller's original preset
             if (!ct.IsCancellationRequested && !IsApexRunning())
             {
                 string restoreTarget = bestScore.Score > 0 ? bestPreset : currentPreset;
+                string restoreWs = bestScore.Score > 0 ? bestWsMode : initialWsMode;
+                SetYoutubeWsMode(restoreWs);
                 if (!string.IsNullOrWhiteSpace(restoreTarget) && !string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase))
                 {
                     try { Start(restoreTarget); } catch { }
@@ -873,8 +968,48 @@ namespace ApexConnect.Services
 
             result.FoundFull = bestScore.AllDiscordOk;
             result.SelectedPreset = bestPreset;
+            result.SelectedYoutubeWsMode = bestWsMode;
             result.BestScore = bestScore;
             return result;
+        }
+
+        private static async Task<DpiProbeScore> TryAlternativeYoutubeWsModesAsync(
+            string preset,
+            string alreadyTestedMode,
+            Action<string> onAttemptPreset,
+            CancellationToken ct)
+        {
+            foreach (string wsMode in YoutubeWsModes)
+            {
+                if (ct.IsCancellationRequested || IsApexRunning())
+                    break;
+                if (string.Equals(wsMode, alreadyTestedMode, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                SetYoutubeWsMode(wsMode);
+                if (onAttemptPreset != null)
+                    onAttemptPreset(string.Format("Подбор YouTube WS ({0}): {1}", wsMode, preset));
+
+                try
+                {
+                    Start(preset);
+                    await Task.Delay(1200, ct).ConfigureAwait(false);
+                    DpiProbeScore sc = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
+                    LoggerService.Info(string.Format(
+                        "Тест YouTube WS [{0} | {1}]: Discord API={2}, Discord GW={3}, YouTube={4} ({5}/3)",
+                        preset,
+                        wsMode,
+                        sc.DiscordApiOk ? "OK" : "FAIL",
+                        sc.DiscordGatewayOk ? "OK" : "FAIL",
+                        sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
+                        sc.Score));
+
+                    if (sc.AllOk)
+                        return sc;
+                }
+                catch { }
+            }
+            return null;
         }
     }
 }

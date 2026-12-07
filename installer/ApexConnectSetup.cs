@@ -22,9 +22,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("2.5.0.0")]
-[assembly: AssemblyFileVersion("2.5.0.0")]
-[assembly: AssemblyInformationalVersion("2.5")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyInformationalVersion("3.0")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +194,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "2.5";
+        private const string AppVersion = "3.0";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
