@@ -58,11 +58,11 @@ namespace ApexConnect.Services
         public const string HybridPrefix = "HYBRID: ";
         private const string HybridSeparator = " || ";
         private const string ResourceName = "zapret_bundle.zip";
-        private const string BundleVersion = "v2.0.0-apexconnect-6";
+        private const string BundleVersion = "v2.0.0-apexconnect-7";
 
         // 'ws-fake' first: Chrome 145+ forces 1800B X25519MLKEM768 ClientHello; without GooglevideoWS (wssize + fake),
-        // external googlevideo.com nodes stall (0s buffer) on TSPU. ws-fake gives ~2x faster Chrome 1080p buffering than ws-disorder.
-        public static readonly string[] YoutubeWsModes = { "ws-fake", "ws-disorder", "ws-disorder2", "disabled" };
+        // external googlevideo.com nodes stall (0s buffer) on TSPU. 'ws-4k' uses scale=4 (1 MB window) for faster 1440p/4K60 buffering.
+        public static readonly string[] YoutubeWsModes = { "ws-fake", "ws-4k", "ws-disorder", "ws-disorder2", "disabled" };
         public const string DefaultYoutubeWsMode = "ws-fake";
         private static volatile string _youtubeWsMode = DefaultYoutubeWsMode;
         private static volatile bool _isRestarting;
@@ -404,6 +404,11 @@ namespace ApexConnect.Services
             {
                 ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
                 ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
+            }
+            else if (string.Equals(mode, "ws-4k", StringComparison.OrdinalIgnoreCase))
+            {
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate:scale=4 --in-range=x --lua-desync=wssize:wsize=1:scale=4 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-disorder2", StringComparison.OrdinalIgnoreCase))
             {

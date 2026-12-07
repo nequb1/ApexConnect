@@ -1291,6 +1291,7 @@ namespace ApexConnect.UI
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
             _cmbYoutubeWsMode.Items.Add("ws-fake (Рекомендуемый — 5 фейков + wssize)");
+            _cmbYoutubeWsMode.Items.Add("ws-4k (1440p/4K — окно 1 МБ + 5 фейков)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder (мультисплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("disabled (выключен — без wssize)");

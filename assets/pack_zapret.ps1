@@ -22,6 +22,17 @@ Get-ChildItem (Join-Path $SrcRoot "lua") -File | ForEach-Object {
     Copy-Item $_.FullName -Destination (Join-Path $stage ("lua\" + $_.Name)) -Force
 }
 
+# Allow wssize_compensate:scale=N (defaults to 1 for full backward compatibility with ws-fake/ws-disorder/ws-disorder2)
+$wsCompPath = Join-Path $stage "lua\wssize-compensate.lua"
+if (Test-Path $wsCompPath) {
+    $wsComp = Get-Content $wsCompPath -Raw -Encoding UTF8
+    $wsComp = $wsComp.Replace(
+        'if #(dis.payload or "") > 0 or not shift or shift <= 1 then',
+        'local target_scale = tonumber(desync.arg and desync.arg.scale) or 1' + "`r`n" + '        if #(dis.payload or "") > 0 or not shift or shift <= target_scale then'
+    ).Replace('shift - 1', 'shift - target_scale')
+    [System.IO.File]::WriteAllText($wsCompPath, $wsComp, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 $listFiles = @(
     "list-general.txt",
     "list-google.txt",
