@@ -58,7 +58,7 @@ namespace ApexConnect.Services
         public const string HybridPrefix = "HYBRID: ";
         private const string HybridSeparator = " || ";
         private const string ResourceName = "zapret_bundle.zip";
-        private const string BundleVersion = "v2.0.0-apexconnect-5";
+        private const string BundleVersion = "v2.0.0-apexconnect-6";
 
         // 'ws-fake' first: Chrome 145+ forces 1800B X25519MLKEM768 ClientHello; without GooglevideoWS (wssize + fake),
         // external googlevideo.com nodes stall (0s buffer) on TSPU. ws-fake gives ~2x faster Chrome 1080p buffering than ws-disorder.
@@ -291,7 +291,7 @@ namespace ApexConnect.Services
                 string exclPath = Path.Combine(engineRoot, "lists", "list-exclude.txt");
                 if (!File.Exists(exclPath)) return;
                 string existing = File.ReadAllText(exclPath, Encoding.UTF8);
-                string[] required = { "ea.com", "respawn.com", "split.io", "vivox.com", "easyanticheat.net", "anticheat.ac" };
+                string[] required = { "ea.com", "respawn.com", "split.io", "vivox.com", "easyanticheat.net", "anticheat.ac", "cloudflare-dns.com", "one.one.one.one", "dns.google" };
                 var missing = new List<string>();
                 foreach (string d in required)
                 {
@@ -703,14 +703,15 @@ namespace ApexConnect.Services
             Task<int> tYtWeb = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://www.youtube.com/generate_204", ct);
             Task<int> tYtApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://youtubei.googleapis.com/generate_204", ct);
             Task<int> tYtVideo = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://redirector.googlevideo.com/generate_204", ct);
+            Task<int> tYtExt = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://rr1---sn-4g5ednsd.googlevideo.com/generate_204", ct);
             Task<bool> tYtMedia = ProbeBodyDownloadAsync(DirectProbeHttp, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", 10000, ct);
 
-            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtMedia).ConfigureAwait(false);
+            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtExt, tYtMedia).ConfigureAwait(false);
             score.DiscordApiOk = tDiscordApi.Result >= 0;
             score.DiscordGatewayOk = tDiscordGw.Result >= 0;
             score.YtWebOk = tYtWeb.Result >= 0;
             score.YtApiOk = tYtApi.Result >= 0;
-            score.YtVideoOk = tYtVideo.Result >= 0;
+            score.YtVideoOk = tYtVideo.Result >= 0 && tYtExt.Result >= 0;
             score.YtMediaOk = tYtMedia.Result;
             score.YouTubeOk = score.YtWebOk && score.YtApiOk && score.YtVideoOk && score.YtMediaOk;
 
@@ -934,17 +935,17 @@ namespace ApexConnect.Services
             string[] preferredOrder =
             {
                 "ALT14 (v2)",
+                "FAKE TLS AUTO ALT (fakedsplit + badseq)",
+                "ALT5 (syndata + multidisorder)",
                 "ALT4 (fake + multisplit + badseq 1000)",
-                "SIMPLE FAKE (ts + google)",
-                "FAKE TLS AUTO ALT4 (v2)",
-                "FAKE TLS AUTO (Рекомендуемый)",
+                "ALT11 (fake + multisplit 664 + ts)",
                 "ALT12 (fake + multisplit + hostfakesplit)",
                 "ALT13 (hostfakesplit mail.ru)",
                 "EXP (quic + multisplit + hostfakesplit)",
-                "FAKE TLS AUTO ALT3 (ts)",
-                "FAKE TLS AUTO ALT2 (badseq)",
-                "ALT11 (fake + multisplit 664 + ts)",
-                "ALT (fake + fakedsplit + ts)"
+                "ALT (fake + fakedsplit + ts)",
+                "SIMPLE FAKE (ts + google)",
+                "FAKE TLS AUTO ALT4 (v2)",
+                "FAKE TLS AUTO (Рекомендуемый)"
             };
             var ordered = new List<string>();
             if (!string.IsNullOrWhiteSpace(currentPreset) &&

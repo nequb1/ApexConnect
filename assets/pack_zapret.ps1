@@ -110,7 +110,12 @@ $extras = @(
 Add-Content -Path $listGeneral -Value ("`r`n" + ($extras -join "`r`n")) -Encoding UTF8
 
 $listExclude = Join-Path $stage "lists\list-exclude.txt"
-Add-Content -Path $listExclude -Value "`r`nea.com`r`nrespawn.com`r`nsplit.io`r`nvivox.com`r`neasyanticheat.net`r`nanticheat.ac" -Encoding UTF8
+Add-Content -Path $listExclude -Value "`r`nea.com`r`nrespawn.com`r`nsplit.io`r`nvivox.com`r`neasyanticheat.net`r`nanticheat.ac`r`ncloudflare-dns.com`r`none.one.one.one`r`ndns.google" -Encoding UTF8
+
+$ipsetExclude = Join-Path $stage "lists\ipset-exclude.txt"
+if (Test-Path $ipsetExclude) {
+    Add-Content -Path $ipsetExclude -Value "`r`n104.16.248.249`r`n104.16.249.249" -Encoding UTF8
+}
 
 # Extract all 24 presets from Flowseal 2.0.0 general*.bat in recommended order
 $order = @(
@@ -155,6 +160,8 @@ foreach ($item in $order) {
         $args = $args -replace "%LUA%", "{LUA}"
         $args = $args -replace "%YoutubeWSOptions%", "{YT_WS_OPTS}"
         $args = $args -replace "%YoutubeWSProfile%", "{YT_WS_PROFILE}"
+        # Cover googlevideo/youtube QUIC (UDP 443) in ALL 24 presets, not only list-general.txt
+        $args = $args -replace '(--name="Domain Quic"\s+--filter-udp=443\s+--hostlist="\{LISTS\}list-general\.txt")', '$1 --hostlist="{LISTS}list-google.txt"'
         $presetLines.Add($item.Name + "`t" + $args)
     }
 }
