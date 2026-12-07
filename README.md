@@ -4,8 +4,8 @@
 
 ## Ключевые возможности v2.5
 1. **Встроенный DPI-движок (`EmbeddedZapretEngine`) с гибридным синтезом (`HYBRID`)**:
-   - Компоненты (`winws.exe`, `WinDivert64.sys`, `cygwin1.dll`, `.bin` и списки доменов) упакованы внутрь `ApexConnect.exe` (`zapret_bundle.zip`) и распаковываются в `%LocalAppData%\ApexConnect\engine\`.
-   - 22 встроенных профиля Zapret 1.10.4 (`FAKE TLS AUTO`, `ALT`, `ALT2`..`ALT13`, `SIMPLE FAKE`, `EXP`, `Standard`) + **автоматический синтез гибридных `HYBRID`-стратегий** (объединение рабочей части для Discord и рабочей части для YouTube из разных профилей в один обход).
+   - Компоненты **Flowseal/zapret-discord-youtube 2.0.0** (`winws2.exe`, `lua\*.lua`, `WinDivert64.sys`, `cygwin1.dll`, `.bin` и списки доменов) упакованы внутрь `ApexConnect.exe` (`zapret_bundle.zip`) и распаковываются в `%LocalAppData%\ApexConnect\engine\`.
+   - 24 встроенных профиля Zapret 2.0.0 (`FAKE TLS AUTO`, `ALT`, `ALT2`..`ALT14`, `FAKE TLS AUTO ALT4`, `SIMPLE FAKE`, `EXP`, `Standard`) + **автоматический и ручной синтез `HYBRID`-стратегий** + **Lua-профиль `GooglevideoWS` (`wssize-compensate.lua` / `wssize-retry.lua`)** против зависаний видеопотока `googlevideo.com`.
    - **Защита от фризов (`WinDivert`)**: при переключении и подборе стратегий перезапускается только `winws.exe` без многократной выгрузки ядерного драйвера `WinDivert64.sys`.
    - **Совместимость с EA Javelin Anticheat**: при запуске **Apex Legends** `WinDivert` автоматически выгружается, а после выхода из игры — возвращается в работу.
 2. **Встроенный User-Mode DPI Proxy (`TlsFragmentProxy`, `127.0.0.1:18080`)**:

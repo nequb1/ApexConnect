@@ -1613,7 +1613,7 @@ namespace ApexConnectInstaller
         {
             int selfPid = 0;
             try { using (var cur = Process.GetCurrentProcess()) { selfPid = cur.Id; } } catch { }
-            foreach (string name in new[] { "ApexConnect", "winws" })
+            foreach (string name in new[] { "ApexConnect", "winws2", "winws" })
             {
                 Process[] procs = null;
                 try

@@ -1,16 +1,25 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param(
+    [string]$SrcRoot = "C:\Users\ne_qub1\.gemini\antigravity\brain\80ac3a19-a9db-4d20-8aa5-62ef813eefe3\scratch\test_flowseal2\zapret-discord-youtube-2.0.0"
+)
 
-$srcRoot = "C:\Users\ne_qub1\Downloads\zapret-discord-youtube-1.10.4"
+$ErrorActionPreference = "Stop"
+
 $assetsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$stage = Join-Path $env:TEMP ("apexconnect_zapret_stage_" + [Guid]::NewGuid().ToString("N"))
+$stage = Join-Path $env:TEMP ("apexconnect_zapret2_stage_" + [Guid]::NewGuid().ToString("N"))
 $zipOut = Join-Path $assetsDir "zapret_bundle.zip"
 
 New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage "lua") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stage "lists") -Force | Out-Null
 
-# Copy ALL binary files from zapret\bin (winws, WinDivert, cygwin1, and every .bin payload)
-Get-ChildItem (Join-Path $srcRoot "bin") -File | ForEach-Object {
+# Copy ALL binary files from zapret\bin (winws2.exe, WinDivert, cygwin1, and every .bin payload)
+Get-ChildItem (Join-Path $SrcRoot "bin") -File | ForEach-Object {
     Copy-Item $_.FullName -Destination (Join-Path $stage ("bin\" + $_.Name)) -Force
+}
+
+# Copy ALL Lua scripts from zapret\lua (blobs.lua, zapret-lib.lua, zapret-antidpi.lua, wssize-compensate.lua, wssize-retry.lua, quic-upgrade.lua)
+Get-ChildItem (Join-Path $SrcRoot "lua") -File | ForEach-Object {
+    Copy-Item $_.FullName -Destination (Join-Path $stage ("lua\" + $_.Name)) -Force
 }
 
 $listFiles = @(
@@ -25,13 +34,18 @@ $listFiles = @(
 )
 
 foreach ($f in $listFiles) {
-    $p = Join-Path $srcRoot ("lists\" + $f)
+    $p = Join-Path $SrcRoot ("lists\" + $f)
+    $dst = Join-Path $stage ("lists\" + $f)
     if (Test-Path $p) {
-        Copy-Item $p -Destination (Join-Path $stage ("lists\" + $f)) -Force
+        Copy-Item $p -Destination $dst -Force
+    }
+    elseif ($f -like "*-user.txt") {
+        # Ensure user override list files always exist so winws2.exe never fails on missing hostlist/ipset
+        [System.IO.File]::WriteAllText($dst, "", (New-Object System.Text.UTF8Encoding($false)))
     }
 }
 
-# Ensure Telegram Web/WS & extra Discord domains are in list-general.txt, and exclude EA/Apex from WinDivert
+# Ensure Telegram Web/WS, extra Discord & popular domains are in list-general.txt, and exclude EA/Apex from WinDivert
 $listGeneral = Join-Path $stage "lists\list-general.txt"
 $extras = @(
     "telegram.org",
@@ -96,48 +110,51 @@ $extras = @(
 Add-Content -Path $listGeneral -Value ("`r`n" + ($extras -join "`r`n")) -Encoding UTF8
 
 $listExclude = Join-Path $stage "lists\list-exclude.txt"
-Add-Content -Path $listExclude -Value "`r`nea.com`r`nrespawn.com`r`nsplit.io" -Encoding UTF8
+Add-Content -Path $listExclude -Value "`r`nea.com`r`nrespawn.com`r`nsplit.io`r`nvivox.com`r`neasyanticheat.net`r`nanticheat.ac" -Encoding UTF8
 
-# Extract all 22 presets from general*.bat in recommended order
+# Extract all 24 presets from Flowseal 2.0.0 general*.bat in recommended order
 $order = @(
     @{ File = "general (FAKE TLS AUTO).bat"; Name = "FAKE TLS AUTO (Рекомендуемый)" },
-    @{ File = "general (ALT).bat"; Name = "ALT (fake + fakedsplit + ts)" },
-    @{ File = "general (ALT2).bat"; Name = "ALT2 (multisplit 652 + badseq)" },
-    @{ File = "general (ALT5).bat"; Name = "ALT5 (syndata + multidisorder)" },
-    @{ File = "general (ALT6).bat"; Name = "ALT6 (multisplit 681)" },
-    @{ File = "general (ALT7).bat"; Name = "ALT7 (multisplit sniext+1 + syndata)" },
-    @{ File = "general (ALT11).bat"; Name = "ALT11 (fake + multisplit 664 + ts)" },
-    @{ File = "general (FAKE TLS AUTO ALT2).bat"; Name = "FAKE TLS AUTO ALT2 (badseq)" },
+    @{ File = "general (FAKE TLS AUTO ALT4).bat"; Name = "FAKE TLS AUTO ALT4 (v2)" },
     @{ File = "general (FAKE TLS AUTO ALT3).bat"; Name = "FAKE TLS AUTO ALT3 (ts)" },
+    @{ File = "general (FAKE TLS AUTO ALT2).bat"; Name = "FAKE TLS AUTO ALT2 (badseq)" },
     @{ File = "general (FAKE TLS AUTO ALT).bat"; Name = "FAKE TLS AUTO ALT (fakedsplit + badseq)" },
-    @{ File = "general.bat"; Name = "Standard (general — multisplit 568)" },
-    @{ File = "general (ALT3).bat"; Name = "ALT3 (hostfakesplit ya.ru)" },
     @{ File = "general (ALT4).bat"; Name = "ALT4 (fake + multisplit + badseq 1000)" },
-    @{ File = "general (ALT8).bat"; Name = "ALT8 (fake + badseq 2)" },
-    @{ File = "general (ALT9).bat"; Name = "ALT9 (hostfakesplit ozon.ru)" },
-    @{ File = "general (ALT10).bat"; Name = "ALT10 (fake + ts)" },
+    @{ File = "general (ALT14).bat"; Name = "ALT14 (v2)" },
     @{ File = "general (ALT12).bat"; Name = "ALT12 (fake + multisplit + hostfakesplit)" },
     @{ File = "general (ALT13).bat"; Name = "ALT13 (hostfakesplit mail.ru)" },
+    @{ File = "general (ALT11).bat"; Name = "ALT11 (fake + multisplit 664 + ts)" },
+    @{ File = "general (ALT).bat"; Name = "ALT (fake + fakedsplit + ts)" },
+    @{ File = "general (EXP).bat"; Name = "EXP (quic + multisplit + hostfakesplit)" },
     @{ File = "general (SIMPLE FAKE).bat"; Name = "SIMPLE FAKE (ts + google)" },
     @{ File = "general (SIMPLE FAKE ALT).bat"; Name = "SIMPLE FAKE ALT (badseq 2)" },
     @{ File = "general (SIMPLE FAKE ALT2).bat"; Name = "SIMPLE FAKE ALT2 (ts + stun2)" },
-    @{ File = "general (EXP).bat"; Name = "EXP (quic + multisplit + hostfakesplit)" }
+    @{ File = "general.bat"; Name = "Standard (general — multisplit 568)" },
+    @{ File = "general (ALT2).bat"; Name = "ALT2 (multisplit 652 + badseq)" },
+    @{ File = "general (ALT3).bat"; Name = "ALT3 (hostfakesplit ya.ru)" },
+    @{ File = "general (ALT5).bat"; Name = "ALT5 (syndata + multidisorder)" },
+    @{ File = "general (ALT6).bat"; Name = "ALT6 (multisplit 681)" },
+    @{ File = "general (ALT7).bat"; Name = "ALT7 (multisplit sniext+1 + syndata)" },
+    @{ File = "general (ALT8).bat"; Name = "ALT8 (fake + badseq 2)" },
+    @{ File = "general (ALT9).bat"; Name = "ALT9 (hostfakesplit ozon.ru)" },
+    @{ File = "general (ALT10).bat"; Name = "ALT10 (fake + ts)" }
 )
 
 $presetLines = New-Object System.Collections.Generic.List[string]
 foreach ($item in $order) {
-    $batPath = Join-Path $srcRoot $item.File
+    $batPath = Join-Path $SrcRoot $item.File
     if (!(Test-Path $batPath)) { continue }
     $raw = (Get-Content $batPath -Raw) -replace "\^\r?\n", " "
-    if ($raw -match 'winws\.exe"\s+(.+)$') {
-        $args = $Matches[1].Trim()
-        # Collapse whitespace, resolve bat variables/escapes into runtime placeholders {BIN} and {LISTS}
-        $args = ($args -replace "\s+", " ").Trim()
+    if ($raw -match '(?s)winws2\.exe"\s+(.+)$') {
+        $args = ($Matches[1].Trim() -replace "\s+", " ").Trim()
         $args = $args -replace "\^!", "!"
         $args = $args -replace "%GameFilterTCP%", "12"
         $args = $args -replace "%GameFilterUDP%", "12"
         $args = $args -replace "%BIN%", "{BIN}"
         $args = $args -replace "%LISTS%", "{LISTS}"
+        $args = $args -replace "%LUA%", "{LUA}"
+        $args = $args -replace "%YoutubeWSOptions%", "{YT_WS_OPTS}"
+        $args = $args -replace "%YoutubeWSProfile%", "{YT_WS_PROFILE}"
         $presetLines.Add($item.Name + "`t" + $args)
     }
 }

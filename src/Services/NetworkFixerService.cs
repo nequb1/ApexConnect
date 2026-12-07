@@ -327,7 +327,7 @@ namespace ApexConnect.Services
             {
                 RunCommand("sc.exe", string.Format("stop \"{0}\"", name), true);
             }
-            KillProcessesByName("winws", "goodbyedpi");
+            KillProcessesByName("winws2", "winws", "goodbyedpi");
             LoggerService.Success("Конфликтующие драйверы WinDivert/Zapret остановлены.");
         }
 

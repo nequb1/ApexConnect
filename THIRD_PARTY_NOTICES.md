@@ -7,7 +7,7 @@ It incorporates, builds upon, or redistributes components and strategies from th
 
 ## 1. zapret-discord-youtube (Flowseal)
 - **Repository:** https://github.com/Flowseal/zapret-discord-youtube
-- **Used components:** Curated DPI bypass presets (`presets.tsv`), domain hostlists (`list-general.txt`, `list-google.txt`, `list-exclude.txt`, `ipset-exclude.txt`), and payload binaries (`.bin`).
+- **Used components:** Curated DPI bypass presets (`presets.tsv`, 24 profiles from v2.0.0), Lua anti-DPI / `GooglevideoWS` (`wssize`) scripts (`lua/*.lua`), domain hostlists (`list-general.txt`, `list-google.txt`, `list-exclude.txt`, `ipset-exclude.txt`), and payload binaries (`.bin`).
 - **License:** MIT License
 - **Copyright:**  
   `Copyright (c) 2016-2026 bol-van`  
@@ -42,7 +42,7 @@ SOFTWARE.
 
 ## 2. zapret (bol-van)
 - **Repository:** https://github.com/bol-van/zapret
-- **Used components:** `winws.exe` (unmodified DPI bypass binary bundled in `assets/zapret_bundle.zip`).
+- **Used components:** `winws2.exe` (unmodified zapret2 DPI bypass binary bundled in `assets/zapret_bundle.zip`).
 - **License:** MIT License
 - **Copyright:** `Copyright (c) 2016-2026 bol-van`
 

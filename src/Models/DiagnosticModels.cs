@@ -158,6 +158,7 @@ namespace ApexConnect.Models
             FailoverProxyList = "socks5://127.0.0.1:1080\nsocks5://127.0.0.1:2080\nhttp://127.0.0.1:2081";
             EnableBuiltInDpiEngine = true;
             BuiltInDpiPreset = "HYBRID: ALT4 (fake + multisplit + badseq 1000) || FAKE TLS AUTO (Рекомендуемый)";
+            YoutubeWsMode = "ws-disorder";
             AutoSwitchDpiPreset = true;
             AutoPauseZapretForApex = false;
             AutoResumeZapretAfterApex = true;
@@ -215,6 +216,7 @@ namespace ApexConnect.Models
         public string FailoverProxyList { get; set; }
         public bool EnableBuiltInDpiEngine { get; set; }
         public string BuiltInDpiPreset { get; set; }
+        public string YoutubeWsMode { get; set; }
         public bool AutoSwitchDpiPreset { get; set; }
         public bool AutoPauseZapretForApex { get; set; }
         public bool AutoResumeZapretAfterApex { get; set; }

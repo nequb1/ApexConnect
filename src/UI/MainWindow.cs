@@ -96,6 +96,7 @@ namespace ApexConnect.UI
         private StackPanel _manualHybridPanel;
         private ComboBox _cmbHybridDiscord;
         private ComboBox _cmbHybridYoutube;
+        private ComboBox _cmbYoutubeWsMode;
         private CheckBox _chkAutoSwitchDpi;
         private CheckBox _chkAutoPauseDpi;
         private CheckBox _chkAutoResumeDpi;
@@ -1272,6 +1273,43 @@ namespace ApexConnect.UI
             {
                 if (_manualHybridPanel != null) _manualHybridPanel.Visibility = Visibility.Visible;
             };
+
+            // YouTube WS (GooglevideoWS wssize engine from Flowseal 2.0.0)
+            var ytWsRow = new Grid { Margin = new Thickness(0, 2, 0, 10) };
+            ytWsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            ytWsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var ytWsLbl = new TextBlock
+            {
+                Text = "YouTube WS (фикс зависаний видео googlevideo.com):",
+                FontSize = 12.5,
+                Foreground = Theme.TextPrimary,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            _cmbYoutubeWsMode = new ComboBox { Height = 32 };
+            _cmbYoutubeWsMode.Items.Add("ws-disorder (Рекомендуемый — против лагов видео)");
+            _cmbYoutubeWsMode.Items.Add("ws-fake (усиленный — 5 фейков + wssize)");
+            _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный сплит + wssize)");
+            _cmbYoutubeWsMode.Items.Add("disabled (выключен)");
+            string curWs = (_config.YoutubeWsMode ?? "ws-disorder").Trim().ToLowerInvariant();
+            _cmbYoutubeWsMode.SelectedIndex = curWs == "ws-fake" ? 1 : (curWs == "ws-disorder2" ? 2 : (curWs == "disabled" ? 3 : 0));
+            _cmbYoutubeWsMode.SelectionChanged += (s, e) =>
+            {
+                if (_cmbYoutubeWsMode.SelectedIndex < 0) return;
+                string newMode = EmbeddedZapretEngine.YoutubeWsModes[Math.Min(_cmbYoutubeWsMode.SelectedIndex, EmbeddedZapretEngine.YoutubeWsModes.Length - 1)];
+                if (string.Equals(_config.YoutubeWsMode, newMode, StringComparison.OrdinalIgnoreCase))
+                    return;
+                _config.YoutubeWsMode = newMode;
+                EmbeddedZapretEngine.SetYoutubeWsMode(newMode);
+                LauncherService.SaveConfig(_config);
+                LoggerService.Info("Режим YouTube WS (GooglevideoWS) изменён на: " + newMode);
+                ReloadDpiAfterListChange();
+            };
+            Grid.SetColumn(ytWsLbl, 0);
+            Grid.SetColumn(_cmbYoutubeWsMode, 1);
+            ytWsRow.Children.Add(ytWsLbl);
+            ytWsRow.Children.Add(_cmbYoutubeWsMode);
+            dpiStack.Children.Add(ytWsRow);
 
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически менять обход Zapret при сбое Discord/YouTube", _config.AutoSwitchDpiPreset);
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
@@ -2653,6 +2691,7 @@ namespace ApexConnect.UI
 
                 LauncherService.EnsureDiscordSkipHostUpdate();
                 NetworkFixerService.ApplyBrowserQuicPolicy(_config.DisableBrowserQuic);
+                EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
 
                 if (NetworkFixerService.IsAdministrator())
                 {
@@ -3510,6 +3549,11 @@ namespace ApexConnect.UI
 
             _config.EnableBuiltInDpiEngine = _chkBuiltInDpi.IsChecked == true;
             _config.BuiltInDpiPreset = (_cmbDpiPreset.SelectedItem as string) ?? EmbeddedZapretEngine.BuiltInPresets[0];
+            if (_cmbYoutubeWsMode != null && _cmbYoutubeWsMode.SelectedIndex >= 0)
+            {
+                _config.YoutubeWsMode = EmbeddedZapretEngine.YoutubeWsModes[Math.Min(_cmbYoutubeWsMode.SelectedIndex, EmbeddedZapretEngine.YoutubeWsModes.Length - 1)];
+                EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
+            }
             _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true;
             _config.AutoPauseZapretForApex = _chkAutoPauseDpi.IsChecked == true;
             _config.AutoResumeZapretAfterApex = _chkAutoResumeDpi.IsChecked == true;

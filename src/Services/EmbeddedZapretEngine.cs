@@ -56,7 +56,10 @@ namespace ApexConnect.Services
         public const string HybridPrefix = "HYBRID: ";
         private const string HybridSeparator = " || ";
         private const string ResourceName = "zapret_bundle.zip";
-        private const string BundleVersion = "v1.10.4-apexconnect-4";
+        private const string BundleVersion = "v2.0.0-apexconnect-5";
+
+        public static readonly string[] YoutubeWsModes = { "ws-disorder", "ws-fake", "ws-disorder2", "disabled" };
+        private static volatile string _youtubeWsMode = "ws-disorder";
 
         private static readonly string EngineRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -118,6 +121,25 @@ namespace ApexConnect.Services
             get { return _activePresetName; }
         }
 
+        public static string YoutubeWsMode
+        {
+            get { return _youtubeWsMode; }
+        }
+
+        public static void SetYoutubeWsMode(string mode)
+        {
+            if (string.IsNullOrWhiteSpace(mode))
+            {
+                _youtubeWsMode = "ws-disorder";
+                return;
+            }
+            string m = mode.Trim().ToLowerInvariant();
+            if (Array.IndexOf(YoutubeWsModes, m) >= 0)
+                _youtubeWsMode = m;
+            else
+                _youtubeWsMode = "ws-disorder";
+        }
+
         public static DpiProbeScore LastProbeScore
         {
             get { return _lastProbeScore; }
@@ -146,9 +168,11 @@ namespace ApexConnect.Services
 
         public static string EnsureExtracted()
         {
-            string winwsExe = Path.Combine(EngineRoot, "bin", "winws.exe");
+            string winwsExe = Path.Combine(EngineRoot, "bin", "winws2.exe");
+            string luaFile = Path.Combine(EngineRoot, "lua", "wssize-compensate.lua");
             string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
             bool needsExtract = !File.Exists(winwsExe) ||
+                                !File.Exists(luaFile) ||
                                 !File.Exists(presetsPath) ||
                                 !File.Exists(VersionMarker) ||
                                 File.ReadAllText(VersionMarker).Trim() != BundleVersion;
@@ -158,6 +182,18 @@ namespace ApexConnect.Services
                 EnsurePresetsLoaded(true);
                 EnsureGameExclusionsInLists(EngineRoot);
                 return EngineRoot;
+            }
+
+            // Preserve user custom domain lists across bundle upgrades
+            var preservedUserFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string[] userListNames = { "list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt" };
+            foreach (string uName in userListNames)
+            {
+                string uPath = Path.Combine(EngineRoot, "lists", uName);
+                if (File.Exists(uPath))
+                {
+                    try { preservedUserFiles[uName] = File.ReadAllText(uPath, Encoding.UTF8); } catch { }
+                }
             }
 
             Stop();
@@ -208,11 +244,24 @@ namespace ApexConnect.Services
                         }
                     }
                 }
+                foreach (string uName in userListNames)
+                {
+                    string uPath = Path.Combine(EngineRoot, "lists", uName);
+                    string saved;
+                    if (preservedUserFiles.TryGetValue(uName, out saved) && !string.IsNullOrWhiteSpace(saved))
+                    {
+                        try { File.WriteAllText(uPath, saved, new UTF8Encoding(false)); } catch { }
+                    }
+                    else if (!File.Exists(uPath))
+                    {
+                        try { File.WriteAllText(uPath, "", new UTF8Encoding(false)); } catch { }
+                    }
+                }
                 File.WriteAllText(VersionMarker, BundleVersion, Encoding.UTF8);
                 _presetArgsCache = null;
                 EnsurePresetsLoaded(true);
                 EnsureGameExclusionsInLists(EngineRoot);
-                LoggerService.Info("Встроенный DPI-движок распакован (" + BuiltInPresets.Length + " стратегий): " + EngineRoot);
+                LoggerService.Info("Встроенный DPI-движок v2 (winws2 + GooglevideoWS) распакован (" + BuiltInPresets.Length + " стратегий): " + EngineRoot);
             }
             finally
             {
@@ -319,7 +368,42 @@ namespace ApexConnect.Services
                 }
                 catch { }
             }
-            return NetworkFixerService.IsProcessRunning("winws");
+            return NetworkFixerService.IsProcessRunning("winws2") ||
+                   NetworkFixerService.IsProcessRunning("winws");
+        }
+
+        private static string ResolveTemplatePlaceholders(string template, string bin, string lists)
+        {
+            if (string.IsNullOrEmpty(template))
+                return template;
+            string root = Path.GetDirectoryName((bin ?? "").TrimEnd('\\', '/')) ?? EngineRoot;
+            string lua = Path.Combine(root, "lua") + "\\";
+            string ytOpts = "";
+            string ytProfile = "";
+            string mode = _youtubeWsMode ?? "ws-disorder";
+
+            if (string.Equals(mode, "ws-disorder", StringComparison.OrdinalIgnoreCase))
+            {
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
+            }
+            else if (string.Equals(mode, "ws-fake", StringComparison.OrdinalIgnoreCase))
+            {
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
+            }
+            else if (string.Equals(mode, "ws-disorder2", StringComparison.OrdinalIgnoreCase))
+            {
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
+            }
+
+            return template
+                .Replace("{YT_WS_OPTS}", ytOpts)
+                .Replace("{YT_WS_PROFILE}", ytProfile)
+                .Replace("{LUA}", lua)
+                .Replace("{BIN}", bin)
+                .Replace("{LISTS}", lists);
         }
 
         public static string BuildPresetArguments(string presetName, string bin, string lists)
@@ -343,7 +427,7 @@ namespace ApexConnect.Services
 
             string template = GetPresetTemplate(presetName);
             if (!string.IsNullOrEmpty(template))
-                return template.Replace("{BIN}", bin).Replace("{LISTS}", lists);
+                return ResolveTemplatePlaceholders(template, bin, lists);
 
             return string.Format(
                 "--wf-tcp=80,443,2053,2083,2087,2096,8443,12 --wf-udp=443,19294-19344,50000-50100,12 " +
@@ -428,7 +512,7 @@ namespace ApexConnect.Services
                 discordBlocks.Insert(insertAt, ytGoogleBlock);
             }
 
-            return string.Join(" --new ", discordBlocks).Replace("{BIN}", bin).Replace("{LISTS}", lists);
+            return ResolveTemplatePlaceholders(string.Join(" --new ", discordBlocks), bin, lists);
         }
 
         public static void Start(string presetName)
@@ -436,14 +520,16 @@ namespace ApexConnect.Services
             lock (StartLock)
             {
                 string root = EnsureExtracted();
-                // Kill previous winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
+                // Kill previous winws2.exe/winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
                 StopProcessOnly();
                 Thread.Sleep(150);
 
                 string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
                 string bin = Path.Combine(root, "bin") + "\\";
                 string lists = Path.Combine(root, "lists") + "\\";
-                string winwsExe = Path.Combine(bin, "winws.exe");
+                string winwsExe = Path.Combine(bin, "winws2.exe");
+                if (!File.Exists(winwsExe))
+                    winwsExe = Path.Combine(bin, "winws.exe");
 
                 string args = BuildPresetArguments(resolvedName, bin, lists);
 
@@ -503,7 +589,7 @@ namespace ApexConnect.Services
             }
             catch { _winwsProcess = null; }
 
-            NetworkFixerService.KillProcessesByName("winws");
+            NetworkFixerService.KillProcessesByName("winws2", "winws");
         }
 
         public static void Stop()
