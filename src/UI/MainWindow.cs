@@ -3262,8 +3262,10 @@ namespace ApexConnect.UI
                     bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (full)
                     {
-                        // Prefer active ws-* modes over 'disabled' when both pass external GGC check (Chrome 145+ MLKEM768 requires wssize on TSPU)
-                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && kbps > bestKbps * 1.15) || (bestIsDisabled && isDisabled && kbps > bestKbps * 1.15))
+                        // Prefer active ws-* modes over 'disabled' when both pass external GGC check; break near-ties by lower latency
+                        bool betterThroughput = kbps > bestKbps * 1.05;
+                        bool fasterLatencyTie = kbps >= bestKbps * 0.95 && ytMs < bestYtMs;
+                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && (betterThroughput || fasterLatencyTie)) || (bestIsDisabled && isDisabled && (betterThroughput || fasterLatencyTie)))
                         {
                             anyFull = true;
                             bestMode = mode;
@@ -3969,26 +3971,30 @@ namespace ApexConnect.UI
             bool allCoreUp = proxyUp && tgUp && (!_config.EnableBuiltInDpiEngine || dpiUp);
             bool anyActive = proxyUp || tgUp || dpiUp;
 
-            if (allCoreUp)
+            string desiredHero = allCoreUp ? "ПОДКЛЮЧЕНО" : (anyActive ? "РАБОТАЕТ ЧАСТИЧНО" : "ОТКЛЮЧЕНО");
+            if (_heroStateText.Text != desiredHero)
             {
-                _heroStateText.Text = "ПОДКЛЮЧЕНО";
-                _heroStateText.Foreground = Theme.TextPrimary;
-                _powerCircleBorder.Background = PowerOnGradient;
-                _powerGlow.Color = Color.FromRgb(0x34, 0xD3, 0x99);
-            }
-            else if (anyActive)
-            {
-                _heroStateText.Text = "РАБОТАЕТ ЧАСТИЧНО";
-                _heroStateText.Foreground = Theme.StatusAmber;
-                _powerCircleBorder.Background = PowerPartialGradient;
-                _powerGlow.Color = Color.FromRgb(0xF5, 0xB8, 0x4E);
-            }
-            else
-            {
-                _heroStateText.Text = "ОТКЛЮЧЕНО";
-                _heroStateText.Foreground = Theme.TextPrimary;
-                _powerCircleBorder.Background = PowerOffGradient;
-                _powerGlow.Color = Color.FromRgb(0xE8, 0x8B, 0x8E);
+                if (allCoreUp)
+                {
+                    _heroStateText.Text = desiredHero;
+                    _heroStateText.Foreground = Theme.TextPrimary;
+                    _powerCircleBorder.Background = PowerOnGradient;
+                    _powerGlow.Color = Color.FromRgb(0x34, 0xD3, 0x99);
+                }
+                else if (anyActive)
+                {
+                    _heroStateText.Text = desiredHero;
+                    _heroStateText.Foreground = Theme.StatusAmber;
+                    _powerCircleBorder.Background = PowerPartialGradient;
+                    _powerGlow.Color = Color.FromRgb(0xF5, 0xB8, 0x4E);
+                }
+                else
+                {
+                    _heroStateText.Text = desiredHero;
+                    _heroStateText.Foreground = Theme.TextPrimary;
+                    _powerCircleBorder.Background = PowerOffGradient;
+                    _powerGlow.Color = Color.FromRgb(0xE8, 0x8B, 0x8E);
+                }
             }
 
             // Metrics card

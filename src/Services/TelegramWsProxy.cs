@@ -112,6 +112,43 @@ namespace ApexConnect.Services
             public WsAttemptCandidate Candidate { get; set; }
         }
 
+        private sealed class TcpOwnedStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly TcpClient _tcp;
+            private int _disposed;
+
+            public TcpOwnedStream(Stream inner, TcpClient tcp)
+            {
+                _inner = inner;
+                _tcp = tcp;
+            }
+
+            public override bool CanRead { get { return _inner.CanRead; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return _inner.CanWrite; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { _inner.Flush(); }
+            public override Task FlushAsync(CancellationToken ct) { return _inner.FlushAsync(ct); }
+            public override int Read(byte[] buffer, int offset, int count) { return _inner.Read(buffer, offset, count); }
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) { return _inner.ReadAsync(buffer, offset, count, ct); }
+            public override void Write(byte[] buffer, int offset, int count) { _inner.Write(buffer, offset, count); }
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) { return _inner.WriteAsync(buffer, offset, count, ct); }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing)
+                {
+                    try { _inner.Dispose(); } catch { }
+                    try { _tcp.Close(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+        }
+
         private static readonly string[] SeedAltCloudflareAnycastIps =
         {
             "104.17.147.22",
@@ -332,7 +369,8 @@ namespace ApexConnect.Services
                     if (ct.IsCancellationRequested) break;
 
                     var current = _verifiedCfDomains;
-                    bool noHealthy = current == null || current.Count == 0 || current[0].LatencyMs > MaxHealthyHandshakeMs;
+                    // Only trigger early re-probe when all domains failed or best exceeds 1800ms (normal evening RTT is 600-1100ms)
+                    bool noHealthy = current == null || current.Count == 0 || current[0].LatencyMs > 1800;
                     bool hourlyDue = (_config == null || _config.AutoRefreshAlternativesHourly) &&
                                      (DateTime.UtcNow - _verifiedCfTime).TotalMinutes >= 60;
 
@@ -1632,7 +1670,7 @@ namespace ApexConnect.Services
                     string scheme = useTls ? "wss" : "ws";
                     return new WsAttemptResult
                     {
-                        Stream = wsTransport,
+                        Stream = new TcpOwnedStream(wsTransport, tcp),
                         Candidate = candidateRef ?? new WsAttemptCandidate { Ip = ip, Sni = sni, HttpHost = httpHost, Strategy = strategy, UseTls = useTls },
                         Label = string.Format("TG WS -> DC{0} подключен через {1}://{2}/apiws ({3}, {4})", signedDc, scheme, httpHost, ip, strategy)
                     };

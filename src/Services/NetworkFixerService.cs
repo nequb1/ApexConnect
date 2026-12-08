@@ -33,14 +33,20 @@ namespace ApexConnect.Services
             "river.data.ea.com"
         };
 
+        private static bool? _cachedIsAdmin;
+
         public static bool IsAdministrator()
         {
+            if (_cachedIsAdmin.HasValue)
+                return _cachedIsAdmin.Value;
             try
             {
                 using (WindowsIdentity id = WindowsIdentity.GetCurrent())
                 {
                     var principal = new WindowsPrincipal(id);
-                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                    bool val = principal.IsInRole(WindowsBuiltInRole.Administrator);
+                    _cachedIsAdmin = val;
+                    return val;
                 }
             }
             catch
