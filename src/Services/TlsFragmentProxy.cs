@@ -1564,101 +1564,109 @@ namespace ApexConnect.Services
         internal static async Task<TcpClient> ConnectViaUpstreamEntryAsync(UpstreamProxyEntry entry, string targetHost, int targetPort, CancellationToken ct)
         {
             var tcp = new TcpClient { NoDelay = true };
-            int connectTimeout = (entry.Host == "127.0.0.1" || entry.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) ? 500 : 2500;
-            using (var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            try
             {
-                connCts.CancelAfter(TimeSpan.FromMilliseconds(connectTimeout));
-                await ConnectHostWithCancelAsync(tcp, entry.Host, entry.Port, connCts.Token).ConfigureAwait(false);
-            }
-
-            NetworkStream stream = tcp.GetStream();
-
-            if (string.Equals(entry.Protocol, "HTTP", StringComparison.OrdinalIgnoreCase))
-            {
-                var req = new StringBuilder();
-                req.AppendFormat("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n", targetHost, targetPort);
-                if (!string.IsNullOrEmpty(entry.Username))
+                int connectTimeout = (entry.Host == "127.0.0.1" || entry.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) ? 500 : 2500;
+                using (var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    string creds = Convert.ToBase64String(Encoding.UTF8.GetBytes(entry.Username + ":" + entry.Password));
-                    req.AppendFormat("Proxy-Authorization: Basic {0}\r\n", creds);
+                    connCts.CancelAfter(TimeSpan.FromMilliseconds(connectTimeout));
+                    await ConnectHostWithCancelAsync(tcp, entry.Host, entry.Port, connCts.Token).ConfigureAwait(false);
                 }
-                req.Append("\r\n");
-                byte[] reqBytes = Encoding.ASCII.GetBytes(req.ToString());
-                await stream.WriteAsync(reqBytes, 0, reqBytes.Length, ct).ConfigureAwait(false);
 
-                string resp = await ReadHttpHeaderAsync(stream, null, ct).ConfigureAwait(false);
-                int eol = !string.IsNullOrEmpty(resp) ? resp.IndexOf('\r') : -1;
-                string statusLine = eol > 0 ? resp.Substring(0, eol) : (resp ?? "");
-                if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) ||
-                    statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
-                    throw new IOException("Upstream HTTP proxy rejected CONNECT.");
+                NetworkStream stream = tcp.GetStream();
+
+                if (string.Equals(entry.Protocol, "HTTP", StringComparison.OrdinalIgnoreCase))
+                {
+                    var req = new StringBuilder();
+                    req.AppendFormat("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n", targetHost, targetPort);
+                    if (!string.IsNullOrEmpty(entry.Username))
+                    {
+                        string creds = Convert.ToBase64String(Encoding.UTF8.GetBytes(entry.Username + ":" + entry.Password));
+                        req.AppendFormat("Proxy-Authorization: Basic {0}\r\n", creds);
+                    }
+                    req.Append("\r\n");
+                    byte[] reqBytes = Encoding.ASCII.GetBytes(req.ToString());
+                    await stream.WriteAsync(reqBytes, 0, reqBytes.Length, ct).ConfigureAwait(false);
+
+                    string resp = await ReadHttpHeaderAsync(stream, null, ct).ConfigureAwait(false);
+                    int eol = !string.IsNullOrEmpty(resp) ? resp.IndexOf('\r') : -1;
+                    string statusLine = eol > 0 ? resp.Substring(0, eol) : (resp ?? "");
+                    if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) ||
+                        statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                        throw new IOException("Upstream HTTP proxy rejected CONNECT.");
+                    return tcp;
+                }
+
+                bool hasAuth = !string.IsNullOrEmpty(entry.Username);
+                byte[] greeting = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
+                await stream.WriteAsync(greeting, 0, greeting.Length, ct).ConfigureAwait(false);
+
+                byte[] methodResp = new byte[2];
+                await TlsBypassEngine.ReadExactAsync(stream, methodResp, 0, 2, ct).ConfigureAwait(false);
+                if (methodResp[0] != 0x05 || methodResp[1] == 0xFF)
+                    throw new IOException("SOCKS5 handshake rejected.");
+
+                if (methodResp[1] == 0x02)
+                {
+                    byte[] userBytes = Encoding.UTF8.GetBytes(entry.Username ?? "");
+                    byte[] passBytes = Encoding.UTF8.GetBytes(entry.Password ?? "");
+                    byte[] authPacket = new byte[3 + userBytes.Length + passBytes.Length];
+                    authPacket[0] = 0x01;
+                    authPacket[1] = (byte)userBytes.Length;
+                    Buffer.BlockCopy(userBytes, 0, authPacket, 2, userBytes.Length);
+                    authPacket[2 + userBytes.Length] = (byte)passBytes.Length;
+                    Buffer.BlockCopy(passBytes, 0, authPacket, 3 + userBytes.Length, passBytes.Length);
+
+                    await stream.WriteAsync(authPacket, 0, authPacket.Length, ct).ConfigureAwait(false);
+                    byte[] authResp = new byte[2];
+                    await TlsBypassEngine.ReadExactAsync(stream, authResp, 0, 2, ct).ConfigureAwait(false);
+                    if (authResp[1] != 0x00)
+                        throw new IOException("SOCKS5 auth failed.");
+                }
+
+                byte[] hostBytes = Encoding.ASCII.GetBytes(targetHost);
+                if (hostBytes.Length > 255)
+                    throw new IOException("SOCKS5 hostname exceeds 255 bytes.");
+                byte[] connectReq = new byte[7 + hostBytes.Length];
+                connectReq[0] = 0x05;
+                connectReq[1] = 0x01;
+                connectReq[2] = 0x00;
+                connectReq[3] = 0x03;
+                connectReq[4] = (byte)hostBytes.Length;
+                Buffer.BlockCopy(hostBytes, 0, connectReq, 5, hostBytes.Length);
+                connectReq[5 + hostBytes.Length] = (byte)(targetPort >> 8);
+                connectReq[6 + hostBytes.Length] = (byte)(targetPort & 0xFF);
+
+                await stream.WriteAsync(connectReq, 0, connectReq.Length, ct).ConfigureAwait(false);
+
+                byte[] replyHead = new byte[4];
+                await TlsBypassEngine.ReadExactAsync(stream, replyHead, 0, 4, ct).ConfigureAwait(false);
+                if (replyHead[1] != 0x00)
+                    throw new IOException(string.Format("SOCKS5 error: 0x{0:X2}", replyHead[1]));
+
+                int addrLen = 0;
+                if (replyHead[3] == 0x01) addrLen = 4;
+                else if (replyHead[3] == 0x04) addrLen = 16;
+                else if (replyHead[3] == 0x03)
+                {
+                    byte[] lenBuf = new byte[1];
+                    await TlsBypassEngine.ReadExactAsync(stream, lenBuf, 0, 1, ct).ConfigureAwait(false);
+                    addrLen = lenBuf[0];
+                }
+
+                if (addrLen + 2 > 0)
+                {
+                    byte[] discard = new byte[addrLen + 2];
+                    await TlsBypassEngine.ReadExactAsync(stream, discard, 0, discard.Length, ct).ConfigureAwait(false);
+                }
+
                 return tcp;
             }
-
-            bool hasAuth = !string.IsNullOrEmpty(entry.Username);
-            byte[] greeting = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
-            await stream.WriteAsync(greeting, 0, greeting.Length, ct).ConfigureAwait(false);
-
-            byte[] methodResp = new byte[2];
-            await TlsBypassEngine.ReadExactAsync(stream, methodResp, 0, 2, ct).ConfigureAwait(false);
-            if (methodResp[0] != 0x05 || methodResp[1] == 0xFF)
-                throw new IOException("SOCKS5 handshake rejected.");
-
-            if (methodResp[1] == 0x02)
+            catch
             {
-                byte[] userBytes = Encoding.UTF8.GetBytes(entry.Username ?? "");
-                byte[] passBytes = Encoding.UTF8.GetBytes(entry.Password ?? "");
-                byte[] authPacket = new byte[3 + userBytes.Length + passBytes.Length];
-                authPacket[0] = 0x01;
-                authPacket[1] = (byte)userBytes.Length;
-                Buffer.BlockCopy(userBytes, 0, authPacket, 2, userBytes.Length);
-                authPacket[2 + userBytes.Length] = (byte)passBytes.Length;
-                Buffer.BlockCopy(passBytes, 0, authPacket, 3 + userBytes.Length, passBytes.Length);
-
-                await stream.WriteAsync(authPacket, 0, authPacket.Length, ct).ConfigureAwait(false);
-                byte[] authResp = new byte[2];
-                await TlsBypassEngine.ReadExactAsync(stream, authResp, 0, 2, ct).ConfigureAwait(false);
-                if (authResp[1] != 0x00)
-                    throw new IOException("SOCKS5 auth failed.");
+                try { tcp.Close(); } catch { }
+                throw;
             }
-
-            byte[] hostBytes = Encoding.ASCII.GetBytes(targetHost);
-            if (hostBytes.Length > 255)
-                throw new IOException("SOCKS5 hostname exceeds 255 bytes.");
-            byte[] connectReq = new byte[7 + hostBytes.Length];
-            connectReq[0] = 0x05;
-            connectReq[1] = 0x01;
-            connectReq[2] = 0x00;
-            connectReq[3] = 0x03;
-            connectReq[4] = (byte)hostBytes.Length;
-            Buffer.BlockCopy(hostBytes, 0, connectReq, 5, hostBytes.Length);
-            connectReq[5 + hostBytes.Length] = (byte)(targetPort >> 8);
-            connectReq[6 + hostBytes.Length] = (byte)(targetPort & 0xFF);
-
-            await stream.WriteAsync(connectReq, 0, connectReq.Length, ct).ConfigureAwait(false);
-
-            byte[] replyHead = new byte[4];
-            await TlsBypassEngine.ReadExactAsync(stream, replyHead, 0, 4, ct).ConfigureAwait(false);
-            if (replyHead[1] != 0x00)
-                throw new IOException(string.Format("SOCKS5 error: 0x{0:X2}", replyHead[1]));
-
-            int addrLen = 0;
-            if (replyHead[3] == 0x01) addrLen = 4;
-            else if (replyHead[3] == 0x04) addrLen = 16;
-            else if (replyHead[3] == 0x03)
-            {
-                byte[] lenBuf = new byte[1];
-                await TlsBypassEngine.ReadExactAsync(stream, lenBuf, 0, 1, ct).ConfigureAwait(false);
-                addrLen = lenBuf[0];
-            }
-
-            if (addrLen + 2 > 0)
-            {
-                byte[] discard = new byte[addrLen + 2];
-                await TlsBypassEngine.ReadExactAsync(stream, discard, 0, discard.Length, ct).ConfigureAwait(false);
-            }
-
-            return tcp;
         }
 
         private static async Task PumpAsync(Stream src, Stream dst, CancellationToken ct)

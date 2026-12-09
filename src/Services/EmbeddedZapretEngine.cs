@@ -87,7 +87,8 @@ namespace ApexConnect.Services
         private static readonly string VersionMarker = Path.Combine(EngineRoot, ".bundle_version");
         private static readonly object StartLock = new object();
         private static Process _winwsProcess;
-        private static string _activePresetName = "";
+        private static volatile string _activePresetName = "";
+        private static volatile string _activeYoutubeWsMode = DefaultYoutubeWsMode;
         private static volatile DpiProbeScore _lastProbeScore;
         private static Dictionary<string, string> _presetArgsCache;
         private static string[] _loadedPresetNames;
@@ -643,6 +644,7 @@ namespace ApexConnect.Services
                 }
 
                 _activePresetName = resolvedName;
+                _activeYoutubeWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
                 LoggerService.Success("Встроенный DPI-движок (YouTube + Discord + голос UDP) запущен: " + resolvedName);
             }
         }
@@ -675,11 +677,14 @@ namespace ApexConnect.Services
 
         public static void Stop()
         {
-            _lastProbeScore = null;
-            StopProcessOnly();
-            if (NetworkFixerService.IsAdministrator())
+            lock (StartLock)
             {
-                NetworkFixerService.StopAllWinDivertConflicts();
+                _lastProbeScore = null;
+                StopProcessOnly();
+                if (NetworkFixerService.IsAdministrator())
+                {
+                    NetworkFixerService.StopAllWinDivertConflicts();
+                }
             }
         }
 
@@ -938,7 +943,8 @@ namespace ApexConnect.Services
         public static async Task<PresetAutoSearchResult> AutoFindWorkingPresetAsync(
             string currentPreset,
             Action<string> onAttemptPreset,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool stopIfApexRunning = false)
         {
             string initialWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
             var result = new PresetAutoSearchResult
@@ -989,7 +995,7 @@ namespace ApexConnect.Services
 
             for (int i = 0; i < ordered.Count; i++)
             {
-                if (ct.IsCancellationRequested || IsApexRunning())
+                if (ct.IsCancellationRequested || (stopIfApexRunning && IsApexRunning()))
                     break;
 
                 string preset = ordered[i];
@@ -1038,7 +1044,7 @@ namespace ApexConnect.Services
                 // If current preset (i == 0) already unlocks Discord, immediately cycle alternative YouTube WS modes (ws-fake / ws-disorder2 / disabled)
                 if (i == 0 && sc.AllDiscordOk && !sc.YouTubeOk)
                 {
-                    DpiProbeScore wsBest = await TryAlternativeYoutubeWsModesAsync(preset, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                    DpiProbeScore wsBest = await TryAlternativeYoutubeWsModesAsync(preset, initialWsMode, onAttemptPreset, ct, stopIfApexRunning).ConfigureAwait(false);
                     if (wsBest != null)
                     {
                         if (wsBest.Score > bestScore.Score)
@@ -1104,7 +1110,7 @@ namespace ApexConnect.Services
                             }
                             if (hScore.AllDiscordOk && !hScore.YouTubeOk)
                             {
-                                DpiProbeScore hWs = await TryAlternativeYoutubeWsModesAsync(hybridName, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                                DpiProbeScore hWs = await TryAlternativeYoutubeWsModesAsync(hybridName, initialWsMode, onAttemptPreset, ct, stopIfApexRunning).ConfigureAwait(false);
                                 if (hWs != null && hWs.AllOk)
                                 {
                                     result.FoundFull = true;
@@ -1113,6 +1119,7 @@ namespace ApexConnect.Services
                                     result.BestScore = hWs;
                                     return result;
                                 }
+                                SetYoutubeWsMode(initialWsMode);
                             }
                         }
                         catch (Exception hex)
@@ -1124,9 +1131,9 @@ namespace ApexConnect.Services
             }
 
             // Final pass: if Discord worked on bestPreset but YouTube didn't, cycle all YouTube WS modes on bestPreset
-            if (!ct.IsCancellationRequested && !IsApexRunning() && bestScore.AllDiscordOk && !bestScore.YouTubeOk)
+            if (!ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()) && bestScore.AllDiscordOk && !bestScore.YouTubeOk)
             {
-                DpiProbeScore finalWs = await TryAlternativeYoutubeWsModesAsync(bestPreset, initialWsMode, onAttemptPreset, ct).ConfigureAwait(false);
+                DpiProbeScore finalWs = await TryAlternativeYoutubeWsModesAsync(bestPreset, initialWsMode, onAttemptPreset, ct, stopIfApexRunning).ConfigureAwait(false);
                 if (finalWs != null && finalWs.AllOk)
                 {
                     result.FoundFull = true;
@@ -1138,20 +1145,23 @@ namespace ApexConnect.Services
             }
 
             // Apply best partial strategy if any worked, otherwise restore caller's original preset
-            if (!ct.IsCancellationRequested && !IsApexRunning())
+            string restoreTarget = bestScore.Score > 0 ? bestPreset : currentPreset;
+            string restoreWs = bestScore.Score > 0 ? bestWsMode : initialWsMode;
+            if (!ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()))
             {
-                string restoreTarget = bestScore.Score > 0 ? bestPreset : currentPreset;
-                string restoreWs = bestScore.Score > 0 ? bestWsMode : initialWsMode;
                 SetYoutubeWsMode(restoreWs);
-                if (!string.IsNullOrWhiteSpace(restoreTarget) && !string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase))
+                bool needRestart = !string.IsNullOrWhiteSpace(restoreTarget) &&
+                    (!string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase) ||
+                     !string.Equals(_activeYoutubeWsMode, restoreWs, StringComparison.OrdinalIgnoreCase));
+                if (needRestart)
                 {
                     try { Start(restoreTarget); } catch { }
                 }
             }
 
-            result.FoundFull = bestScore.AllDiscordOk;
-            result.SelectedPreset = bestPreset;
-            result.SelectedYoutubeWsMode = bestWsMode;
+            result.FoundFull = bestScore.AllOk;
+            result.SelectedPreset = restoreTarget;
+            result.SelectedYoutubeWsMode = restoreWs;
             result.BestScore = bestScore;
             return result;
         }
@@ -1160,11 +1170,12 @@ namespace ApexConnect.Services
             string preset,
             string alreadyTestedMode,
             Action<string> onAttemptPreset,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool stopIfApexRunning = false)
         {
             foreach (string wsMode in YoutubeWsModes)
             {
-                if (ct.IsCancellationRequested || IsApexRunning())
+                if (ct.IsCancellationRequested || (stopIfApexRunning && IsApexRunning()))
                     break;
                 if (string.Equals(wsMode, alreadyTestedMode, StringComparison.OrdinalIgnoreCase))
                     continue;
