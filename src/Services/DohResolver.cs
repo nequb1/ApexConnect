@@ -72,43 +72,51 @@ namespace ApexConnect.Services
             if (IPAddress.TryParse(hostname, out directIp))
                 return new List<IPAddress> { directIp };
 
-            Task<List<IPAddress>> dohTask = ResolveAsync(hostname, ct);
-            Task<List<IPAddress>> sysTask = ResolveSystemIpv4Async(hostname);
+            List<IPAddress> dohIps = await ResolveAsync(hostname, ct).ConfigureAwait(false);
+            if (dohIps != null && dohIps.Count > 0)
+                return dohIps;
 
-            await Task.WhenAll(dohTask, sysTask).ConfigureAwait(false);
-            var merged = new List<IPAddress>();
-            if (dohTask.Result != null)
-            {
-                foreach (IPAddress ip in dohTask.Result)
-                {
-                    if (!merged.Contains(ip)) merged.Add(ip);
-                }
-            }
-            if (sysTask.Result != null)
-            {
-                foreach (IPAddress ip in sysTask.Result)
-                {
-                    if (!merged.Contains(ip)) merged.Add(ip);
-                }
-            }
-            return merged;
+            // Only fall back to system DNS when DoH returned nothing, bounded to 1200ms so dead DNS never stalls connections
+            return await ResolveSystemIpv4Async(hostname, 1200, ct).ConfigureAwait(false);
         }
 
-        private static async Task<List<IPAddress>> ResolveSystemIpv4Async(string hostname)
+        private static bool IsValidPublicIpv4(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                return false;
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.None))
+                return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b[0] == 0 || b[0] == 127)
+                return false;
+            return true;
+        }
+
+        private static async Task<List<IPAddress>> ResolveSystemIpv4Async(string hostname, int timeoutMs, CancellationToken ct)
         {
             var list = new List<IPAddress>();
             try
             {
-                IPAddress[] addrs = await Dns.GetHostAddressesAsync(hostname).ConfigureAwait(false);
+                Task<IPAddress[]> dnsTask = Dns.GetHostAddressesAsync(hostname);
+                using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    Task delayTask = Task.Delay(timeoutMs, delayCts.Token);
+                    Task completed = await Task.WhenAny(dnsTask, delayTask).ConfigureAwait(false);
+                    if (completed != dnsTask)
+                    {
+                        var unused = dnsTask.ContinueWith(
+                            t => { var ignored = t.Exception; },
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                        return list;
+                    }
+                    delayCts.Cancel();
+                }
+
+                IPAddress[] addrs = await dnsTask.ConfigureAwait(false);
                 foreach (IPAddress ip in addrs)
                 {
-                    if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
-                        !IPAddress.IsLoopback(ip) &&
-                        !ip.ToString().StartsWith("127.") &&
-                        !list.Contains(ip))
-                    {
+                    if (IsValidPublicIpv4(ip) && !list.Contains(ip))
                         list.Add(ip);
-                    }
                 }
             }
             catch { }
@@ -126,7 +134,7 @@ namespace ApexConnect.Services
 
             CacheEntry cached;
             if (Cache.TryGetValue(hostname, out cached) && cached.ExpiresAt > DateTime.UtcNow)
-                return cached.Addresses;
+                return new List<IPAddress>(cached.Addresses);
 
             DohEndpointDef[] currentEndpoints = _orderedEndpoints;
             string escaped = Uri.EscapeDataString(hostname);
@@ -188,7 +196,7 @@ namespace ApexConnect.Services
             {
                 Cache[hostname] = new CacheEntry
                 {
-                    Addresses = merged,
+                    Addresses = new List<IPAddress>(merged),
                     ExpiresAt = DateTime.UtcNow.AddMinutes(5)
                 };
                 PruneCacheIfNeeded();
@@ -285,7 +293,7 @@ namespace ApexConnect.Services
                         if (!row.ContainsKey("type") || Convert.ToInt32(row["type"]) != 1) continue;
                         if (!row.ContainsKey("data")) continue;
                         IPAddress ip;
-                        if (IPAddress.TryParse(Convert.ToString(row["data"]), out ip) && !ips.Contains(ip))
+                        if (IPAddress.TryParse(Convert.ToString(row["data"]), out ip) && IsValidPublicIpv4(ip) && !ips.Contains(ip))
                             ips.Add(ip);
                     }
                 }

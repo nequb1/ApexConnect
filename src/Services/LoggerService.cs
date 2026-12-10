@@ -51,7 +51,9 @@ namespace ApexConnect.Services
             }
             var handler = OnLog;
             if (handler != null)
-                handler(line);
+            {
+                try { handler(line); } catch { }
+            }
         }
 
         public static string GetLogFilePath()

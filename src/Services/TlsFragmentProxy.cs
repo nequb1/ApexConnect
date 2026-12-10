@@ -115,7 +115,6 @@ namespace ApexConnect.Services
         private bool _pacApplied;
         private string _prevAutoConfigUrl;
         private bool _hasPrevAutoConfig;
-        private long _activeConnections;
         private long _fragmentedHandshakes;
         private long _failoverSwitches;
         private string _lastActiveRoute = "User-Mode DPI (локально)";
@@ -124,7 +123,6 @@ namespace ApexConnect.Services
 
         public bool IsRunning { get; private set; }
         public int ListenPort { get; private set; }
-        public long ActiveConnections { get { return Interlocked.Read(ref _activeConnections); } }
         public long FragmentedHandshakes { get { return Interlocked.Read(ref _fragmentedHandshakes); } }
         public long FailoverSwitches { get { return Interlocked.Read(ref _failoverSwitches); } }
         public string LastActiveRoute { get { return _lastActiveRoute; } }
@@ -229,7 +227,23 @@ namespace ApexConnect.Services
             _cts = new CancellationTokenSource();
 
             int port = _config.ProxyPort > 1024 && _config.ProxyPort < 65535 ? _config.ProxyPort : 18080;
-            for (int attempt = 0; attempt < 10; attempt++)
+            // Retry the configured port briefly on rapid restarts so PAC URL stays stable on port 18080
+            for (int retry = 0; retry < 3 && _listener == null; retry++)
+            {
+                try
+                {
+                    _listener = new TcpListener(IPAddress.Loopback, port);
+                    _listener.Start();
+                    ListenPort = port;
+                    break;
+                }
+                catch
+                {
+                    _listener = null;
+                    if (retry < 2) Thread.Sleep(150);
+                }
+            }
+            for (int attempt = 1; attempt < 10 && _listener == null; attempt++)
             {
                 try
                 {
@@ -426,10 +440,24 @@ namespace ApexConnect.Services
             }
 
             working.Sort((a, b) => a.Value.CompareTo(b.Value));
-            int cap = Math.Min(8, working.Count);
-            var ranked = new IPAddress[cap];
-            for (int i = 0; i < cap; i++)
-                ranked[i] = working[i].Key;
+            var rankedList = new List<IPAddress>(8);
+            foreach (var w in working)
+            {
+                if (rankedList.Count >= 8) break;
+                if (!rankedList.Contains(w.Key))
+                    rankedList.Add(w.Key);
+            }
+            // Preserve remaining seed IPs after ranked working IPs so transient blips never shrink the backup pool to 1 IP
+            if (seedIps != null && rankedList.Count > 0 && rankedList.Count < 6)
+            {
+                foreach (IPAddress seedIp in seedIps)
+                {
+                    if (rankedList.Count >= 8) break;
+                    if (!rankedList.Contains(seedIp))
+                        rankedList.Add(seedIp);
+                }
+            }
+            var ranked = rankedList.ToArray();
 
             return new PoolBenchmarkResult
             {
@@ -513,7 +541,7 @@ namespace ApexConnect.Services
             var cts = Interlocked.Exchange(ref _cts, null);
             try { if (cts != null) cts.Cancel(); } catch { }
             try { if (_listener != null) _listener.Stop(); } catch { }
-            try { if (cts != null) cts.Dispose(); } catch { }
+            // Do not dispose cts synchronously while detached connection tasks may still call CreateLinkedTokenSource(ct)
 
             if (_pacApplied)
                 ApplySystemPac(false);
@@ -664,12 +692,11 @@ namespace ApexConnect.Services
             public List<IPAddress> CandidateIps { get; set; }
             public List<UpstreamProxyEntry> ProxyPool { get; set; }
             public byte[] PreReadInitial { get; set; }
+            public bool HasUnreadRequestBody { get; set; }
         }
 
         private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
         {
-            Interlocked.Increment(ref _activeConnections);
-
             try
             {
                 client.NoDelay = true;
@@ -783,7 +810,7 @@ namespace ApexConnect.Services
                     initialOverride = unbridgedInit;
                 }
 
-                await RelayWithFailoverAsync(clientStream, prep.Host, prep.Port, prep.CandidateIps, prep.ProxyPool, ct, initialOverride).ConfigureAwait(false);
+                await RelayWithFailoverAsync(clientStream, prep.Host, prep.Port, prep.CandidateIps, prep.ProxyPool, ct, initialOverride, prep.HasUnreadRequestBody).ConfigureAwait(false);
             }
             catch
             {
@@ -791,7 +818,6 @@ namespace ApexConnect.Services
             finally
             {
                 try { if (client != null) client.Close(); } catch { }
-                Interlocked.Decrement(ref _activeConnections);
             }
         }
 
@@ -828,6 +854,11 @@ namespace ApexConnect.Services
             {
                 byte[] lenBuf = new byte[1];
                 await TlsBypassEngine.ReadExactAsync(clientStream, lenBuf, 0, 1, ct).ConfigureAwait(false);
+                if (lenBuf[0] == 0)
+                {
+                    await clientStream.WriteAsync(new byte[] { 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, 0, 10, ct).ConfigureAwait(false);
+                    return new PreparedTunnelRequest { HandledDirectly = true };
+                }
                 byte[] domBytes = new byte[lenBuf[0]];
                 await TlsBypassEngine.ReadExactAsync(clientStream, domBytes, 0, domBytes.Length, ct).ConfigureAwait(false);
                 targetHost = Encoding.ASCII.GetString(domBytes);
@@ -893,6 +924,7 @@ namespace ApexConnect.Services
             sb.AppendFormat("{0} {1} HTTP/1.1\r\n", method, pathAndQuery);
             bool hasHostHeader = false;
             int contentLen = 0;
+            bool isChunked = false;
             for (int i = 1; i < headerLines.Length; i++)
             {
                 string line = headerLines[i];
@@ -908,6 +940,11 @@ namespace ApexConnect.Services
                     if (int.TryParse(line.Substring(15).Trim(), out parsedLen) && parsedLen > 0)
                         contentLen = parsedLen;
                 }
+                if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                    line.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    isChunked = true;
+                }
                 sb.Append(line).Append("\r\n");
             }
             if (!hasHostHeader)
@@ -916,7 +953,8 @@ namespace ApexConnect.Services
 
             byte[] hdrBytes = Encoding.ASCII.GetBytes(sb.ToString());
             byte[] reqBytes = hdrBytes;
-            if (contentLen > 0 && contentLen <= 65536)
+            bool hasUnreadBody = isChunked || contentLen > 65536;
+            if (!isChunked && contentLen > 0 && contentLen <= 65536)
             {
                 byte[] bodyBytes = new byte[contentLen];
                 using (var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -935,7 +973,8 @@ namespace ApexConnect.Services
                 Port = port,
                 CandidateIps = candidateIps,
                 ProxyPool = proxyPool,
-                PreReadInitial = reqBytes
+                PreReadInitial = reqBytes,
+                HasUnreadRequestBody = hasUnreadBody
             };
         }
 
@@ -946,7 +985,8 @@ namespace ApexConnect.Services
             List<IPAddress> candidateIps,
             List<UpstreamProxyEntry> proxyPool,
             CancellationToken ct,
-            byte[] preReadInitial = null)
+            byte[] preReadInitial = null,
+            bool hasUnreadRequestBody = false)
         {
             byte[] firstBuf;
             int firstRead;
@@ -964,16 +1004,45 @@ namespace ApexConnect.Services
             }
 
             bool isTls = TlsBypassEngine.IsTlsClientHello(firstBuf, firstRead);
+            string stickyKey = string.Format("{0}:{1}:{2}", host, port, isTls ? 1 : 0);
             byte[] respBuf = new byte[16384];
             TcpClient workingRemote = null;
             int workingRespBytes = 0;
 
-            // 1. Try cached working route for this host first
+            // For plain HTTP uploads (>64KB or chunked), connect directly and start bidirectional pumping immediately so body isn't deadlocked
+            if (hasUnreadRequestBody && !isTls)
+            {
+                foreach (IPAddress ip in candidateIps)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
+                    try
+                    {
+                        using (var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        {
+                            connCts.CancelAfter(2500);
+                            await ConnectWithCancelAsync(tcp, ip, port, connCts.Token).ConfigureAwait(false);
+                        }
+                        if (tcp.Connected)
+                        {
+                            NetworkStream ns = tcp.GetStream();
+                            await ns.WriteAsync(firstBuf, 0, firstRead, ct).ConfigureAwait(false);
+                            await ns.FlushAsync(ct).ConfigureAwait(false);
+                            workingRemote = tcp;
+                            break;
+                        }
+                    }
+                    catch { }
+                    try { tcp.Close(); } catch { }
+                }
+            }
+
+            // 1. Try cached working route for this host:port:tls first
             IPAddress failedStickyIp = null;
             DpiStrategy? failedStickyStrategy = null;
             bool failedStickyTcp = false;
             StickyRoute sticky;
-            if (_stickyRoutes.TryGetValue(host, out sticky) && sticky.CachedAt > DateTime.UtcNow.AddMinutes(-10))
+            if (workingRemote == null && _stickyRoutes.TryGetValue(stickyKey, out sticky) && sticky.CachedAt > DateTime.UtcNow.AddMinutes(-10))
             {
                 if (sticky.UseUpstream && sticky.Upstream != null)
                 {
@@ -1010,14 +1079,14 @@ namespace ApexConnect.Services
                 if (workingRemote == null)
                 {
                     StickyRoute removed;
-                    _stickyRoutes.TryRemove(host, out removed);
+                    _stickyRoutes.TryRemove(stickyKey, out removed);
                 }
             }
 
             // 2. If UseUpstreamProxy is forced, try proxy pool before local DPI
             if (workingRemote == null && _config.UseUpstreamProxy && proxyPool.Count > 0)
             {
-                var forcedUp = await TryPoolFailoverAsync(host, port, proxyPool, firstBuf, firstRead, respBuf, ct).ConfigureAwait(false);
+                var forcedUp = await TryPoolFailoverAsync(host, port, stickyKey, proxyPool, firstBuf, firstRead, respBuf, ct).ConfigureAwait(false);
                 if (forcedUp.Client != null)
                 {
                     workingRemote = forcedUp.Client;
@@ -1108,7 +1177,7 @@ namespace ApexConnect.Services
                             }
 
                             _lastActiveRoute = string.Format("{0} ({1})", strat, ip);
-                            _stickyRoutes[host] = new StickyRoute
+                            _stickyRoutes[stickyKey] = new StickyRoute
                             {
                                 UseUpstream = false,
                                 Strategy = strat,
@@ -1125,7 +1194,7 @@ namespace ApexConnect.Services
             // 4. Auto-failover to backup proxy pool if local DPI couldn't penetrate ISP filter
             if (workingRemote == null && _config.AutoFailover && !_config.UseUpstreamProxy && proxyPool.Count > 0)
             {
-                var failoverUp = await TryPoolFailoverAsync(host, port, proxyPool, firstBuf, firstRead, respBuf, ct).ConfigureAwait(false);
+                var failoverUp = await TryPoolFailoverAsync(host, port, stickyKey, proxyPool, firstBuf, firstRead, respBuf, ct).ConfigureAwait(false);
                 if (failoverUp.Client != null)
                 {
                     workingRemote = failoverUp.Client;
@@ -1194,6 +1263,7 @@ namespace ApexConnect.Services
         private async Task<DirectAttemptResult> TryPoolFailoverAsync(
             string host,
             int port,
+            string stickyKey,
             List<UpstreamProxyEntry> pool,
             byte[] firstBuf,
             int firstRead,
@@ -1208,7 +1278,7 @@ namespace ApexConnect.Services
                 {
                     Interlocked.Increment(ref _failoverSwitches);
                     _lastActiveRoute = "Failover: " + entry.DisplayName;
-                    _stickyRoutes[host] = new StickyRoute
+                    _stickyRoutes[stickyKey] = new StickyRoute
                     {
                         UseUpstream = true,
                         Upstream = entry,
@@ -1233,7 +1303,7 @@ namespace ApexConnect.Services
             CancellationToken ct)
         {
             var result = new DirectAttemptResult();
-            TcpClient tcp = new TcpClient { NoDelay = true, ReceiveBufferSize = 524288, SendBufferSize = 524288 };
+            TcpClient tcp = new TcpClient(ip.AddressFamily) { NoDelay = true, ReceiveBufferSize = 524288, SendBufferSize = 524288 };
             bool connected = false;
             try
             {
@@ -1261,7 +1331,8 @@ namespace ApexConnect.Services
                     : (strategy == DpiStrategy.OobSniSplit ? 1800 : 1500);
                 using (var readDelayCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    Task<int> readTask = ns.ReadAsync(respBuf, 0, respBuf.Length, ct);
+                    byte[] localBuf = new byte[respBuf.Length];
+                    Task<int> readTask = ns.ReadAsync(localBuf, 0, localBuf.Length, ct);
                     if (await Task.WhenAny(readTask, Task.Delay(readTimeoutMs, readDelayCts.Token)).ConfigureAwait(false) != readTask)
                     {
                         readDelayCts.Cancel();
@@ -1280,6 +1351,7 @@ namespace ApexConnect.Services
                         return result;
                     }
 
+                    Buffer.BlockCopy(localBuf, 0, respBuf, 0, read);
                     result.Client = tcp;
                     result.ReadBytes = read;
                     return result;
@@ -1314,7 +1386,8 @@ namespace ApexConnect.Services
 
                 using (var upDelayCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    Task<int> readTask = ns.ReadAsync(respBuf, 0, respBuf.Length, ct);
+                    byte[] localBuf = new byte[respBuf.Length];
+                    Task<int> readTask = ns.ReadAsync(localBuf, 0, localBuf.Length, ct);
                     if (await Task.WhenAny(readTask, Task.Delay(3500, upDelayCts.Token)).ConfigureAwait(false) != readTask)
                     {
                         upDelayCts.Cancel();
@@ -1333,6 +1406,7 @@ namespace ApexConnect.Services
                         return result;
                     }
 
+                    Buffer.BlockCopy(localBuf, 0, respBuf, 0, read);
                     result.Client = tcp;
                     result.ReadBytes = read;
                     return result;
@@ -1575,92 +1649,104 @@ namespace ApexConnect.Services
 
                 NetworkStream stream = tcp.GetStream();
 
-                if (string.Equals(entry.Protocol, "HTTP", StringComparison.OrdinalIgnoreCase))
+                using (var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    var req = new StringBuilder();
-                    req.AppendFormat("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n", targetHost, targetPort);
-                    if (!string.IsNullOrEmpty(entry.Username))
+                    hsCts.CancelAfter(TimeSpan.FromMilliseconds(4000));
+                    using (hsCts.Token.Register(() => { try { tcp.Close(); } catch { } }))
                     {
-                        string creds = Convert.ToBase64String(Encoding.UTF8.GetBytes(entry.Username + ":" + entry.Password));
-                        req.AppendFormat("Proxy-Authorization: Basic {0}\r\n", creds);
+                        CancellationToken hsCt = hsCts.Token;
+                        if (string.Equals(entry.Protocol, "HTTP", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var req = new StringBuilder();
+                            req.AppendFormat("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n", targetHost, targetPort);
+                            if (!string.IsNullOrEmpty(entry.Username))
+                            {
+                                string creds = Convert.ToBase64String(Encoding.UTF8.GetBytes(entry.Username + ":" + entry.Password));
+                                req.AppendFormat("Proxy-Authorization: Basic {0}\r\n", creds);
+                            }
+                            req.Append("\r\n");
+                            byte[] reqBytes = Encoding.ASCII.GetBytes(req.ToString());
+                            await stream.WriteAsync(reqBytes, 0, reqBytes.Length, hsCt).ConfigureAwait(false);
+
+                            string resp = await ReadHttpHeaderAsync(stream, null, hsCt).ConfigureAwait(false);
+                            int eol = !string.IsNullOrEmpty(resp) ? resp.IndexOf('\r') : -1;
+                            string statusLine = eol > 0 ? resp.Substring(0, eol) : (resp ?? "");
+                            if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) ||
+                                statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                                throw new IOException("Upstream HTTP proxy rejected CONNECT.");
+                            return tcp;
+                        }
+
+                        bool hasAuth = !string.IsNullOrEmpty(entry.Username);
+                        byte[] greeting = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
+                        await stream.WriteAsync(greeting, 0, greeting.Length, hsCt).ConfigureAwait(false);
+
+                        byte[] methodResp = new byte[2];
+                        await TlsBypassEngine.ReadExactAsync(stream, methodResp, 0, 2, hsCt).ConfigureAwait(false);
+                        if (methodResp[0] != 0x05 || (methodResp[1] != 0x00 && (!hasAuth || methodResp[1] != 0x02)))
+                            throw new IOException("SOCKS5 handshake rejected.");
+
+                        if (methodResp[1] == 0x02)
+                        {
+                            byte[] userBytes = Encoding.UTF8.GetBytes(entry.Username ?? "");
+                            byte[] passBytes = Encoding.UTF8.GetBytes(entry.Password ?? "");
+                            byte[] authPacket = new byte[3 + userBytes.Length + passBytes.Length];
+                            authPacket[0] = 0x01;
+                            authPacket[1] = (byte)userBytes.Length;
+                            Buffer.BlockCopy(userBytes, 0, authPacket, 2, userBytes.Length);
+                            authPacket[2 + userBytes.Length] = (byte)passBytes.Length;
+                            Buffer.BlockCopy(passBytes, 0, authPacket, 3 + userBytes.Length, passBytes.Length);
+
+                            await stream.WriteAsync(authPacket, 0, authPacket.Length, hsCt).ConfigureAwait(false);
+                            byte[] authResp = new byte[2];
+                            await TlsBypassEngine.ReadExactAsync(stream, authResp, 0, 2, hsCt).ConfigureAwait(false);
+                            if (authResp[1] != 0x00)
+                                throw new IOException("SOCKS5 auth failed.");
+                        }
+
+                        byte[] hostBytes = Encoding.ASCII.GetBytes(targetHost);
+                        if (hostBytes.Length > 255)
+                            throw new IOException("SOCKS5 hostname exceeds 255 bytes.");
+                        byte[] connectReq = new byte[7 + hostBytes.Length];
+                        connectReq[0] = 0x05;
+                        connectReq[1] = 0x01;
+                        connectReq[2] = 0x00;
+                        connectReq[3] = 0x03;
+                        connectReq[4] = (byte)hostBytes.Length;
+                        Buffer.BlockCopy(hostBytes, 0, connectReq, 5, hostBytes.Length);
+                        connectReq[5 + hostBytes.Length] = (byte)(targetPort >> 8);
+                        connectReq[6 + hostBytes.Length] = (byte)(targetPort & 0xFF);
+
+                        await stream.WriteAsync(connectReq, 0, connectReq.Length, hsCt).ConfigureAwait(false);
+
+                        byte[] replyHead = new byte[4];
+                        await TlsBypassEngine.ReadExactAsync(stream, replyHead, 0, 4, hsCt).ConfigureAwait(false);
+                        if (replyHead[1] != 0x00)
+                            throw new IOException(string.Format("SOCKS5 error: 0x{0:X2}", replyHead[1]));
+
+                        int addrLen;
+                        if (replyHead[3] == 0x01) addrLen = 4;
+                        else if (replyHead[3] == 0x04) addrLen = 16;
+                        else if (replyHead[3] == 0x03)
+                        {
+                            byte[] lenBuf = new byte[1];
+                            await TlsBypassEngine.ReadExactAsync(stream, lenBuf, 0, 1, hsCt).ConfigureAwait(false);
+                            addrLen = lenBuf[0];
+                        }
+                        else
+                        {
+                            throw new IOException(string.Format("SOCKS5 unsupported ATYP: 0x{0:X2}", replyHead[3]));
+                        }
+
+                        if (addrLen + 2 > 0)
+                        {
+                            byte[] discard = new byte[addrLen + 2];
+                            await TlsBypassEngine.ReadExactAsync(stream, discard, 0, discard.Length, hsCt).ConfigureAwait(false);
+                        }
+
+                        return tcp;
                     }
-                    req.Append("\r\n");
-                    byte[] reqBytes = Encoding.ASCII.GetBytes(req.ToString());
-                    await stream.WriteAsync(reqBytes, 0, reqBytes.Length, ct).ConfigureAwait(false);
-
-                    string resp = await ReadHttpHeaderAsync(stream, null, ct).ConfigureAwait(false);
-                    int eol = !string.IsNullOrEmpty(resp) ? resp.IndexOf('\r') : -1;
-                    string statusLine = eol > 0 ? resp.Substring(0, eol) : (resp ?? "");
-                    if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) ||
-                        statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
-                        throw new IOException("Upstream HTTP proxy rejected CONNECT.");
-                    return tcp;
                 }
-
-                bool hasAuth = !string.IsNullOrEmpty(entry.Username);
-                byte[] greeting = hasAuth ? new byte[] { 0x05, 0x02, 0x00, 0x02 } : new byte[] { 0x05, 0x01, 0x00 };
-                await stream.WriteAsync(greeting, 0, greeting.Length, ct).ConfigureAwait(false);
-
-                byte[] methodResp = new byte[2];
-                await TlsBypassEngine.ReadExactAsync(stream, methodResp, 0, 2, ct).ConfigureAwait(false);
-                if (methodResp[0] != 0x05 || methodResp[1] == 0xFF)
-                    throw new IOException("SOCKS5 handshake rejected.");
-
-                if (methodResp[1] == 0x02)
-                {
-                    byte[] userBytes = Encoding.UTF8.GetBytes(entry.Username ?? "");
-                    byte[] passBytes = Encoding.UTF8.GetBytes(entry.Password ?? "");
-                    byte[] authPacket = new byte[3 + userBytes.Length + passBytes.Length];
-                    authPacket[0] = 0x01;
-                    authPacket[1] = (byte)userBytes.Length;
-                    Buffer.BlockCopy(userBytes, 0, authPacket, 2, userBytes.Length);
-                    authPacket[2 + userBytes.Length] = (byte)passBytes.Length;
-                    Buffer.BlockCopy(passBytes, 0, authPacket, 3 + userBytes.Length, passBytes.Length);
-
-                    await stream.WriteAsync(authPacket, 0, authPacket.Length, ct).ConfigureAwait(false);
-                    byte[] authResp = new byte[2];
-                    await TlsBypassEngine.ReadExactAsync(stream, authResp, 0, 2, ct).ConfigureAwait(false);
-                    if (authResp[1] != 0x00)
-                        throw new IOException("SOCKS5 auth failed.");
-                }
-
-                byte[] hostBytes = Encoding.ASCII.GetBytes(targetHost);
-                if (hostBytes.Length > 255)
-                    throw new IOException("SOCKS5 hostname exceeds 255 bytes.");
-                byte[] connectReq = new byte[7 + hostBytes.Length];
-                connectReq[0] = 0x05;
-                connectReq[1] = 0x01;
-                connectReq[2] = 0x00;
-                connectReq[3] = 0x03;
-                connectReq[4] = (byte)hostBytes.Length;
-                Buffer.BlockCopy(hostBytes, 0, connectReq, 5, hostBytes.Length);
-                connectReq[5 + hostBytes.Length] = (byte)(targetPort >> 8);
-                connectReq[6 + hostBytes.Length] = (byte)(targetPort & 0xFF);
-
-                await stream.WriteAsync(connectReq, 0, connectReq.Length, ct).ConfigureAwait(false);
-
-                byte[] replyHead = new byte[4];
-                await TlsBypassEngine.ReadExactAsync(stream, replyHead, 0, 4, ct).ConfigureAwait(false);
-                if (replyHead[1] != 0x00)
-                    throw new IOException(string.Format("SOCKS5 error: 0x{0:X2}", replyHead[1]));
-
-                int addrLen = 0;
-                if (replyHead[3] == 0x01) addrLen = 4;
-                else if (replyHead[3] == 0x04) addrLen = 16;
-                else if (replyHead[3] == 0x03)
-                {
-                    byte[] lenBuf = new byte[1];
-                    await TlsBypassEngine.ReadExactAsync(stream, lenBuf, 0, 1, ct).ConfigureAwait(false);
-                    addrLen = lenBuf[0];
-                }
-
-                if (addrLen + 2 > 0)
-                {
-                    byte[] discard = new byte[addrLen + 2];
-                    await TlsBypassEngine.ReadExactAsync(stream, discard, 0, discard.Length, ct).ConfigureAwait(false);
-                }
-
-                return tcp;
             }
             catch
             {

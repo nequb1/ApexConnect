@@ -60,9 +60,9 @@ namespace ApexConnect.Services
         private const string ResourceName = "zapret_bundle.zip";
         private const string BundleVersion = "v2.0.0-apexconnect-7";
 
-        // 'ws-4k' first: native 16MB Windows TCP scale + wsize=1 handshake + tcp_ts_up + fake_default_tls + 3600s ipcache
-        // (~235 Mbps, 5/5 external GGC, 4K60 in Chrome 158). 'ws-fake' (scale=1) remains intact as fallback.
-        public static readonly string[] YoutubeWsModes = { "ws-4k", "ws-fake", "ws-disorder", "ws-disorder2", "disabled" };
+        // 'ws-4k' first: strict-TSPU-proven scale=1 + wssize_compensate + fake_default_tls + 4-point multidisorder (100% external GGC, 100+ Mbps).
+        // 'ws-fast': native 16MB Windows TCP scale (no scale=1) for lenient ISPs.
+        public static readonly string[] YoutubeWsModes = { "ws-4k", "ws-fast", "ws-fake", "ws-disorder", "ws-disorder2", "disabled" };
         public const string DefaultYoutubeWsMode = "ws-4k";
         private static volatile string _youtubeWsMode = DefaultYoutubeWsMode;
         private static volatile bool _isRestarting;
@@ -86,6 +86,7 @@ namespace ApexConnect.Services
 
         private static readonly string VersionMarker = Path.Combine(EngineRoot, ".bundle_version");
         private static readonly object StartLock = new object();
+        private static readonly object PresetCacheLock = new object();
         private static Process _winwsProcess;
         private static volatile string _activePresetName = "";
         private static volatile string _activeYoutubeWsMode = DefaultYoutubeWsMode;
@@ -232,6 +233,7 @@ namespace ApexConnect.Services
                     resStream.CopyTo(fs);
                 }
 
+                bool anyExtractionFailed = false;
                 using (ZipArchive archive = ZipFile.OpenRead(tempZip))
                 {
                     foreach (ZipArchiveEntry entry in archive.Entries)
@@ -242,19 +244,30 @@ namespace ApexConnect.Services
                         string destDir = Path.GetDirectoryName(destPath);
                         if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
                             Directory.CreateDirectory(destDir);
-                        try
+                        bool extracted = false;
+                        for (int attempt = 0; attempt < 2 && !extracted; attempt++)
                         {
-                            entry.ExtractToFile(destPath, true);
-                        }
-                        catch (IOException)
-                        {
-                            if (!File.Exists(destPath))
-                                throw;
-                        }
-                        catch (UnauthorizedAccessException)
-                        {
-                            if (!File.Exists(destPath))
-                                throw;
+                            try
+                            {
+                                entry.ExtractToFile(destPath, true);
+                                extracted = true;
+                            }
+                            catch (IOException)
+                            {
+                                if (attempt == 0) { Thread.Sleep(200); continue; }
+                                if (!File.Exists(destPath))
+                                    throw;
+                                anyExtractionFailed = true;
+                                LoggerService.Warn("Не удалось обновить занятый файл движка: " + entry.FullName);
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                if (attempt == 0) { Thread.Sleep(200); continue; }
+                                if (!File.Exists(destPath))
+                                    throw;
+                                anyExtractionFailed = true;
+                                LoggerService.Warn("Нет доступа для обновления файла движка: " + entry.FullName);
+                            }
                         }
                     }
                 }
@@ -271,8 +284,8 @@ namespace ApexConnect.Services
                         try { File.WriteAllText(uPath, "", new UTF8Encoding(false)); } catch { }
                     }
                 }
-                File.WriteAllText(VersionMarker, BundleVersion, Encoding.UTF8);
-                _presetArgsCache = null;
+                if (!anyExtractionFailed)
+                    File.WriteAllText(VersionMarker, BundleVersion, Encoding.UTF8);
                 EnsurePresetsLoaded(true);
                 EnsureGameExclusionsInLists(EngineRoot);
                 LoggerService.Info("Встроенный DPI-движок v2 (winws2 + GooglevideoWS) распакован (" + BuiltInPresets.Length + " стратегий): " + EngineRoot);
@@ -285,46 +298,63 @@ namespace ApexConnect.Services
             return EngineRoot;
         }
 
+        private static void AppendMissingExactLines(string filePath, string[] required)
+        {
+            if (!File.Exists(filePath)) return;
+            var existingLines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in File.ReadAllLines(filePath, Encoding.UTF8))
+            {
+                string trimmed = (raw ?? "").Trim();
+                if (!string.IsNullOrEmpty(trimmed) && !trimmed.StartsWith("#"))
+                    existingLines.Add(trimmed);
+            }
+            var missing = new List<string>();
+            foreach (string d in required)
+            {
+                if (!existingLines.Contains(d))
+                    missing.Add(d);
+            }
+            if (missing.Count > 0)
+                File.AppendAllText(filePath, Environment.NewLine + string.Join(Environment.NewLine, missing) + Environment.NewLine, new UTF8Encoding(false));
+        }
+
         private static void EnsureGameExclusionsInLists(string engineRoot)
         {
             try
             {
                 string exclPath = Path.Combine(engineRoot, "lists", "list-exclude.txt");
-                if (!File.Exists(exclPath)) return;
-                string existing = File.ReadAllText(exclPath, Encoding.UTF8);
                 string[] required = { "ea.com", "respawn.com", "split.io", "vivox.com", "easyanticheat.net", "anticheat.ac", "cloudflare-dns.com", "one.one.one.one", "dns.google" };
-                var missing = new List<string>();
-                foreach (string d in required)
-                {
-                    if (existing.IndexOf(d, StringComparison.OrdinalIgnoreCase) < 0)
-                        missing.Add(d);
-                }
-                if (missing.Count > 0)
-                    File.AppendAllText(exclPath, Environment.NewLine + string.Join(Environment.NewLine, missing) + Environment.NewLine, Encoding.UTF8);
+                AppendMissingExactLines(exclPath, required);
 
                 string googleList = Path.Combine(engineRoot, "lists", "list-google.txt");
-                if (File.Exists(googleList))
+                string[] gReq =
                 {
-                    string gExisting = File.ReadAllText(googleList, Encoding.UTF8);
-                    string[] gReq =
-                    {
-                        "googlevideo.com",
-                        "redirector.googlevideo.com",
-                        "youtubei.googleapis.com",
-                        "youtube.googleapis.com",
-                        "jnn-pa.googleapis.com",
-                        "ggpht.com",
-                        "googleusercontent.com",
-                        "gstatic.com"
-                    };
-                    var gMissing = new List<string>();
-                    foreach (string d in gReq)
-                    {
-                        if (gExisting.IndexOf(d, StringComparison.OrdinalIgnoreCase) < 0)
-                            gMissing.Add(d);
-                    }
-                    if (gMissing.Count > 0)
-                        File.AppendAllText(googleList, Environment.NewLine + string.Join(Environment.NewLine, gMissing) + Environment.NewLine, Encoding.UTF8);
+                    "googlevideo.com",
+                    "redirector.googlevideo.com",
+                    "youtubei.googleapis.com",
+                    "youtube.googleapis.com",
+                    "jnn-pa.googleapis.com",
+                    "signaler-pa.googleapis.com",
+                    "play.googleapis.com",
+                    "ggpht.com",
+                    "googleusercontent.com",
+                    "gstatic.com",
+                    "gvt1.com",
+                    "gvt2.com",
+                    "yt.be",
+                    "nhacmp3youtube.com"
+                };
+                AppendMissingExactLines(googleList, gReq);
+
+                // Tune wssize-retry.lua budget for parallel 2K/4K60 Chrome streams (prevent mid-video RST exhaustion)
+                string wsRetryLua = Path.Combine(engineRoot, "lua", "wssize-retry.lua");
+                if (File.Exists(wsRetryLua))
+                {
+                    string luaSrc = File.ReadAllText(wsRetryLua, Encoding.UTF8);
+                    const string oldBudget = "local reset_limit, reset_period, destination_limit = 8, 10, 256";
+                    const string newBudget = "local reset_limit, reset_period, destination_limit = 24, 10, 512";
+                    if (luaSrc.IndexOf(oldBudget, StringComparison.Ordinal) >= 0)
+                        File.WriteAllText(wsRetryLua, luaSrc.Replace(oldBudget, newBudget), new UTF8Encoding(false));
                 }
             }
             catch { }
@@ -332,36 +362,39 @@ namespace ApexConnect.Services
 
         private static void EnsurePresetsLoaded(bool forceReload)
         {
-            if (_presetArgsCache != null && !forceReload)
-                return;
-
-            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var names = new List<string>();
-            string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
-            if (File.Exists(presetsPath))
+            lock (PresetCacheLock)
             {
-                try
+                if (_presetArgsCache != null && !forceReload)
+                    return;
+
+                var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var names = new List<string>();
+                string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
+                if (File.Exists(presetsPath))
                 {
-                    string[] lines = File.ReadAllLines(presetsPath, Encoding.UTF8);
-                    foreach (string line in lines)
+                    try
                     {
-                        if (string.IsNullOrWhiteSpace(line)) continue;
-                        int tab = line.IndexOf('\t');
-                        if (tab <= 0) continue;
-                        string name = line.Substring(0, tab).Trim();
-                        string args = line.Substring(tab + 1).Trim();
-                        if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(args) && !dict.ContainsKey(name))
+                        string[] lines = File.ReadAllLines(presetsPath, Encoding.UTF8);
+                        foreach (string line in lines)
                         {
-                            dict[name] = args;
-                            names.Add(name);
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            int tab = line.IndexOf('\t');
+                            if (tab <= 0) continue;
+                            string name = line.Substring(0, tab).Trim();
+                            string args = line.Substring(tab + 1).Trim();
+                            if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(args) && !dict.ContainsKey(name))
+                            {
+                                dict[name] = args;
+                                names.Add(name);
+                            }
                         }
                     }
+                    catch { }
                 }
-                catch { }
-            }
 
-            _presetArgsCache = dict;
-            _loadedPresetNames = names.Count > 0 ? names.ToArray() : DefaultPresetNames;
+                _presetArgsCache = dict;
+                _loadedPresetNames = names.Count > 0 ? names.ToArray() : DefaultPresetNames;
+            }
         }
 
         public static bool IsApexRunning()
@@ -398,22 +431,27 @@ namespace ApexConnect.Services
 
             if (string.Equals(mode, "ws-disorder", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=3600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
                 ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-fake", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=3600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
                 ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-4k", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=3600 --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --in-range=x --lua-desync=wssize:wsize=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
+            }
+            else if (string.Equals(mode, "ws-fast", StringComparison.OrdinalIgnoreCase))
+            {
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --in-range=x --lua-desync=wssize:wsize=1 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-disorder2", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=3600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
+                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
                 ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
 
@@ -464,28 +502,30 @@ namespace ApexConnect.Services
 
         private static string GetPresetTemplate(string presetName)
         {
-            string template = null;
-            if (_presetArgsCache != null && !string.IsNullOrEmpty(presetName))
+            lock (PresetCacheLock)
             {
-                _presetArgsCache.TryGetValue(presetName, out template);
-                if (template == null)
+                string template = null;
+                if (_presetArgsCache != null && !string.IsNullOrEmpty(presetName))
                 {
-                    foreach (var kv in _presetArgsCache)
+                    _presetArgsCache.TryGetValue(presetName, out template);
+                    if (template == null)
                     {
-                        if (kv.Key.IndexOf(presetName, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            presetName.IndexOf(kv.Key.Split(' ')[0], StringComparison.OrdinalIgnoreCase) >= 0)
+                        foreach (var kv in _presetArgsCache)
                         {
-                            template = kv.Value;
-                            break;
+                            if (kv.Key.IndexOf(presetName, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                template = kv.Value;
+                                break;
+                            }
                         }
                     }
                 }
+
+                if (template == null && _presetArgsCache != null && _loadedPresetNames != null && _loadedPresetNames.Length > 0)
+                    _presetArgsCache.TryGetValue(_loadedPresetNames[0], out template);
+
+                return template;
             }
-
-            if (template == null && _presetArgsCache != null && _loadedPresetNames != null && _loadedPresetNames.Length > 0)
-                _presetArgsCache.TryGetValue(_loadedPresetNames[0], out template);
-
-            return template;
         }
 
         private static string BuildHybridArguments(string discordPreset, string youtubePreset, string bin, string lists)
@@ -796,8 +836,10 @@ namespace ApexConnect.Services
                         if (!string.Equals(extHost, primaryHost, StringComparison.OrdinalIgnoreCase))
                         {
                             extUrl = rawUrl.Replace(primaryHost, extHost);
-                            bool extOk = false;
-                            for (int a = 0; a < 3 && !ct.IsCancellationRequested; a++)
+                            // Require 2 successful probes to extHost (attempt #0 warms up ipcache via wssize_first_retry)
+                            // so flaky ~15% strategies cannot pass by luck and break 4K playback.
+                            int extSuccesses = 0;
+                            for (int a = 0; a < 4 && extSuccesses < 2 && !ct.IsCancellationRequested; a++)
                             {
                                 try
                                 {
@@ -808,10 +850,7 @@ namespace ApexConnect.Services
                                         {
                                             int code = (int)extResp.StatusCode;
                                             if (code >= 200 && code < 500)
-                                            {
-                                                extOk = true;
-                                                break;
-                                            }
+                                                extSuccesses++;
                                         }
                                     }
                                 }
@@ -820,12 +859,12 @@ namespace ApexConnect.Services
                                     if (ct.IsCancellationRequested)
                                         return -1;
                                 }
-                                if (a < 2)
+                                if (extSuccesses < 2 && a < 3)
                                 {
                                     try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { return -1; }
                                 }
                             }
-                            if (!extOk)
+                            if (extSuccesses < 2)
                                 return -1;
                         }
                     }
@@ -1013,7 +1052,7 @@ namespace ApexConnect.Services
                     continue;
                 }
 
-                await Task.Delay(1200, ct).ConfigureAwait(false);
+                try { await Task.Delay(1200, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
                 DpiProbeScore sc = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
 
                 LoggerService.Info(string.Format(
@@ -1083,7 +1122,7 @@ namespace ApexConnect.Services
                         try
                         {
                             Start(hybridName);
-                            await Task.Delay(1200, ct).ConfigureAwait(false);
+                            try { await Task.Delay(1200, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
                             DpiProbeScore hScore = await ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
                             LoggerService.Info(string.Format(
                                 "Тест гибрида [{0} | {1}]: Discord API={2}, Discord GW={3}, YouTube={4} ({5}/3)",
@@ -1147,9 +1186,9 @@ namespace ApexConnect.Services
             // Apply best partial strategy if any worked, otherwise restore caller's original preset
             string restoreTarget = bestScore.Score > 0 ? bestPreset : currentPreset;
             string restoreWs = bestScore.Score > 0 ? bestWsMode : initialWsMode;
+            SetYoutubeWsMode(restoreWs);
             if (!ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()))
             {
-                SetYoutubeWsMode(restoreWs);
                 bool needRestart = !string.IsNullOrWhiteSpace(restoreTarget) &&
                     (!string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase) ||
                      !string.Equals(_activeYoutubeWsMode, restoreWs, StringComparison.OrdinalIgnoreCase));

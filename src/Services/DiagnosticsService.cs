@@ -85,7 +85,7 @@ namespace ApexConnect.Services
                 }
                 else
                 {
-                    IPAddress target = sysIp ?? dohIp;
+                    IPAddress target = dnsPoisoned ? dohIp : (sysIp ?? dohIp);
                     if (target == null)
                     {
                         item.Latency = "—";
@@ -245,44 +245,52 @@ namespace ApexConnect.Services
             return await readTask.ConfigureAwait(false);
         }
 
-        private static async Task AuthenticateModernTlsAsync(SslStream ssl, string host, int timeoutMs)
+        private static async Task AuthenticateModernTlsAsync(SslStream ssl, string host, int timeoutMs, System.Security.Authentication.SslProtocols protocols = System.Security.Authentication.SslProtocols.None)
         {
-            // Let Windows SChannel negotiate modern TLS (1.3 + 1.2) natively like browsers; fall back cleanly to Tls12 only if needed
-            bool needFallback = false;
+            await WaitWithTimeoutAsync(
+                ssl.AuthenticateAsClientAsync(host, null, protocols, false),
+                timeoutMs).ConfigureAwait(false);
+        }
+
+        private static async Task ProbeDirectTlsAsync(IPAddress ip, string sniHost, int port)
+        {
+            Exception firstEx = null;
             try
             {
-                await WaitWithTimeoutAsync(
-                    ssl.AuthenticateAsClientAsync(host, null, System.Security.Authentication.SslProtocols.None, false),
-                    timeoutMs).ConfigureAwait(false);
-                return;
+                using (var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true })
+                {
+                    await WaitWithTimeoutAsync(tcp.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
+                    using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errs) => true))
+                    {
+                        await AuthenticateModernTlsAsync(ssl, sniHost, 3200, System.Security.Authentication.SslProtocols.None).ConfigureAwait(false);
+                        return;
+                    }
+                }
             }
             catch (System.TimeoutException)
             {
                 throw;
             }
+            catch (Exception ex)
+            {
+                firstEx = ex;
+            }
+
+            // Retry TLS 1.2 on a fresh socket/SslStream (reusing a failed SslStream always throws InvalidOperationException)
+            try
+            {
+                using (var tcp2 = new TcpClient(ip.AddressFamily) { NoDelay = true })
+                {
+                    await WaitWithTimeoutAsync(tcp2.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
+                    using (var ssl2 = new SslStream(tcp2.GetStream(), false, (sender, cert, chain, errs) => true))
+                    {
+                        await AuthenticateModernTlsAsync(ssl2, sniHost, 3200, System.Security.Authentication.SslProtocols.Tls12).ConfigureAwait(false);
+                    }
+                }
+            }
             catch
             {
-                needFallback = true;
-            }
-
-            if (needFallback)
-            {
-                await WaitWithTimeoutAsync(
-                    ssl.AuthenticateAsClientAsync(host, null, System.Security.Authentication.SslProtocols.Tls12, false),
-                    timeoutMs).ConfigureAwait(false);
-            }
-        }
-
-        private static async Task ProbeDirectTlsAsync(IPAddress ip, string sniHost, int port)
-        {
-            using (var tcp = new TcpClient { NoDelay = true })
-            {
-                await WaitWithTimeoutAsync(tcp.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
-
-                using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errs) => true))
-                {
-                    await AuthenticateModernTlsAsync(ssl, sniHost, 3200).ConfigureAwait(false);
-                }
+                throw firstEx;
             }
         }
 
@@ -296,9 +304,28 @@ namespace ApexConnect.Services
                 byte[] req = Encoding.ASCII.GetBytes(string.Format("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\n\r\n", host, port));
                 await ns.WriteAsync(req, 0, req.Length).ConfigureAwait(false);
 
-                byte[] buf = new byte[1024];
-                int n = await ReadWithTimeoutAsync(ns, buf, 0, buf.Length, 4500).ConfigureAwait(false);
-                string header = Encoding.ASCII.GetString(buf, 0, n);
+                byte[] buf = new byte[2048];
+                int total = 0;
+                bool headerComplete = false;
+                while (total < buf.Length)
+                {
+                    int n = await ReadWithTimeoutAsync(ns, buf, total, 1, 4500).ConfigureAwait(false);
+                    if (n <= 0)
+                        throw new Exception("Прокси закрыл соединение до ответа CONNECT");
+                    total += n;
+                    if (total >= 4 &&
+                        buf[total - 4] == (byte)'\r' &&
+                        buf[total - 3] == (byte)'\n' &&
+                        buf[total - 2] == (byte)'\r' &&
+                        buf[total - 1] == (byte)'\n')
+                    {
+                        headerComplete = true;
+                        break;
+                    }
+                }
+                if (!headerComplete)
+                    throw new Exception("Некорректный ответ прокси (заголовок CONNECT не завершён)");
+                string header = Encoding.ASCII.GetString(buf, 0, total);
                 int eol = header.IndexOf('\r');
                 string statusLine = eol > 0 ? header.Substring(0, eol) : header;
                 if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) || statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
@@ -402,10 +429,7 @@ namespace ApexConnect.Services
                 if (File.Exists(hostsPath))
                 {
                     string[] lines = File.ReadAllLines(hostsPath);
-                    bool hasExternalEa = lines.Any(l =>
-                        !l.TrimStart().StartsWith("#") &&
-                        (l.IndexOf("stryder.respawn.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                         l.IndexOf("ea.com", StringComparison.OrdinalIgnoreCase) >= 0));
+                    bool hasExternalEa = lines.Any(l => NetworkFixerService.IsEaRespawnHostsLine(l));
                     bool managedByUs = lines.Any(l => l.Contains("# BEGIN APEXCONNECT"));
 
                     if (hasExternalEa && !managedByUs)

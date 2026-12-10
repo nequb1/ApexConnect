@@ -277,7 +277,7 @@ namespace ApexConnect.UI
             {
                 Initialize();
                 UpdateWindowStateVisuals();
-                if (_startMinimizedArg || _config.StartMinimizedToTray)
+                if ((_startMinimizedArg || _config.StartMinimizedToTray) && _trayIcon != null)
                 {
                     HideToTray();
                     WindowState = WindowState.Normal;
@@ -1291,7 +1291,8 @@ namespace ApexConnect.UI
                 Margin = new Thickness(0, 0, 10, 0)
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
-            _cmbYoutubeWsMode.Items.Add("ws-4k (Рекомендуемый — 4K60, 16 МБ)");
+            _cmbYoutubeWsMode.Items.Add("ws-4k (Рекомендуемый — 4K60, стабильный)");
+            _cmbYoutubeWsMode.Items.Add("ws-fast (4K60 — 16 МБ окно, мягкий ТСПУ)");
             _cmbYoutubeWsMode.Items.Add("ws-fake (5 фейков + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder (мультисплит + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder2 (4-точечный + wssize)");
@@ -1323,8 +1324,11 @@ namespace ApexConnect.UI
             dpiStack.Children.Add(ytWsRow);
 
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически проверять и подбирать DPI и YouTube WS при запуске и сбоях", _config.AutoSwitchDpiPreset);
+            _chkAutoSwitchDpi.Click += (s, e) => { _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
+            _chkAutoPauseDpi.Click += (s, e) => { _config.AutoPauseZapretForApex = _chkAutoPauseDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
             _chkAutoResumeDpi = Theme.CreateCheckBox("Автовключение DPI-движка обратно после выхода из Apex Legends", _config.AutoResumeZapretAfterApex);
+            _chkAutoResumeDpi.Click += (s, e) => { _config.AutoResumeZapretAfterApex = _chkAutoResumeDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
             _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) и Kyber TLS в Chrome/Edge — убирает крутилку YouTube", _config.DisableBrowserQuic);
             _chkDisableQuic.Click += (s, e) =>
             {
@@ -3324,10 +3328,12 @@ namespace ApexConnect.UI
                     bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (full)
                     {
-                        // Prefer active ws-* modes over 'disabled' when both pass external GGC check; break near-ties by lower latency
-                        bool betterThroughput = kbps > bestKbps * 1.05;
-                        bool fasterLatencyTie = kbps >= bestKbps * 0.95 && ytMs < bestYtMs;
-                        if (!anyFull || (bestIsDisabled && !isDisabled) || (!isDisabled && (betterThroughput || fasterLatencyTie)) || (bestIsDisabled && isDisabled && (betterThroughput || fasterLatencyTie)))
+                        // Pick fastest working mode; prefer ws-* on ties, but allow 'disabled' to win when it passes external GGC and is >15% faster
+                        bool betterThroughput = isDisabled && !bestIsDisabled
+                            ? kbps > bestKbps * 1.15
+                            : kbps > bestKbps * 1.05;
+                        bool fasterLatencyTie = !isDisabled && kbps >= bestKbps * 0.95 && ytMs < bestYtMs;
+                        if (!anyFull || (bestIsDisabled && !isDisabled && kbps >= bestKbps * 0.85) || betterThroughput || fasterLatencyTie)
                         {
                             anyFull = true;
                             bestMode = mode;
@@ -3345,7 +3351,7 @@ namespace ApexConnect.UI
                     }
                 }
 
-                if (_shutdownCts.IsCancellationRequested)
+                if (_shutdownCts.IsCancellationRequested || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()))
                     return;
 
                 _config.YoutubeWsMode = bestMode;
@@ -3704,6 +3710,8 @@ namespace ApexConnect.UI
                 _tgWs.Stop();
                 _tgWs.Start(_config);
             }
+            EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
+            NetworkFixerService.ApplyBrowserQuicPolicy(_config.DisableBrowserQuic);
             if (EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator())
             {
                 string defaultPreset = _config.BuiltInDpiPreset;
@@ -3862,7 +3870,7 @@ namespace ApexConnect.UI
                 });
             }
 
-            if ((!apexUp || !_config.AutoPauseZapretForApex) && dpiUp && _config.AutoSwitchDpiPreset && !_isSearchingPreset && NetworkFixerService.IsAdministrator())
+            if ((!apexUp || !_config.AutoPauseZapretForApex) && dpiUp && _config.AutoSwitchDpiPreset && !_isSearchingPreset && !EmbeddedZapretEngine.IsRestarting && Volatile.Read(ref _dpiToggleBusy) == 0 && NetworkFixerService.IsAdministrator())
             {
                 _watchdogTickCounter++;
                 if (_watchdogTickCounter >= 50 && Interlocked.CompareExchange(ref _watchdogBusy, 1, 0) == 0) // ~60 seconds
@@ -3905,7 +3913,7 @@ namespace ApexConnect.UI
             // Lightweight live telemetry probe for home card (YouTube + Discord status & latency)
             DpiProbeScore prevLive = EmbeddedZapretEngine.LastProbeScore;
             bool probeDue = prevLive == null || (DateTime.UtcNow - prevLive.CheckedAtUtc).TotalSeconds >= 25;
-            if (dpiUp && !_isSearchingPreset && !_forceRealExit && probeDue &&
+            if (dpiUp && !_isSearchingPreset && !EmbeddedZapretEngine.IsRestarting && Volatile.Read(ref _dpiToggleBusy) == 0 && !_forceRealExit && probeDue &&
                 (DateTime.UtcNow - _lastLiveProbeUtc).TotalSeconds >= 25 &&
                 Interlocked.CompareExchange(ref _liveProbeBusy, 1, 0) == 0)
             {

@@ -112,6 +112,15 @@ namespace ApexConnect.Services
             }
             await _inner.WriteAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _inner.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
     }
 
     public static class TlsBypassEngine
@@ -187,12 +196,20 @@ namespace ApexConnect.Services
             }
 
             int recLen = (buf[3] << 8) | buf[4];
-            if (5 + recLen > len || recLen <= 12)
+            if (recLen <= 12)
             {
                 var copy = new byte[len];
                 Buffer.BlockCopy(buf, 0, copy, 0, len);
                 chunks.Add(copy);
                 return chunks;
+            }
+            if (5 + recLen > len)
+            {
+                // Multi-segment ClientHello (e.g. PQ/ML-KEM > 1400B): fall back to TCP-level slicing
+                int sniLen;
+                int sniPos = FindSniOffset(buf, len, out sniLen);
+                int[] tcpPoints = sniPos > 0 ? new[] { 1, sniPos + 2 } : new[] { 1, Math.Min(len - 1, 24) };
+                return SliceBuffer(buf, len, tcpPoints);
             }
 
             byte verMajor = buf[1];
@@ -434,7 +451,9 @@ namespace ApexConnect.Services
                 if (portSep <= 0)
                     return null;
 
-                string host = work.Substring(0, portSep).Trim('[', ']');
+                string host = work.Substring(0, portSep).Trim('[', ']').Trim();
+                if (string.IsNullOrWhiteSpace(host))
+                    return null;
                 int port;
                 if (!int.TryParse(work.Substring(portSep + 1).Trim(), out port) || port <= 0 || port >= 65536)
                     return null;

@@ -59,11 +59,11 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 6;
                                 SaveConfig(cfg);
                             }
-                            if (cfg.ConfigVersion < 13)
+                            if (cfg.ConfigVersion < 14)
                             {
                                 cfg.BuiltInDpiPreset = "ALT14 (v2)";
                                 cfg.YoutubeWsMode = "ws-4k";
-                                cfg.ConfigVersion = 13;
+                                cfg.ConfigVersion = 14;
                                 SaveConfig(cfg);
                             }
                             return cfg;
@@ -81,13 +81,13 @@ namespace ApexConnect.Services
             {
                 try
                 {
-                    if (config != null && config.ConfigVersion < 13)
-                        config.ConfigVersion = 13;
+                    if (config != null && config.ConfigVersion < 14)
+                        config.ConfigVersion = 14;
                     if (!Directory.Exists(ConfigDir))
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();
                     string json = serializer.Serialize(config);
-                    string tmpPath = ConfigPath + ".tmp";
+                    string tmpPath = ConfigPath + "." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
                     File.WriteAllText(tmpPath, json, new System.Text.UTF8Encoding(false));
                     File.Copy(tmpPath, ConfigPath, true);
                     try { File.Delete(tmpPath); } catch { }
@@ -133,9 +133,7 @@ namespace ApexConnect.Services
                                 FileName = "schtasks.exe",
                                 Arguments = schArgs,
                                 UseShellExecute = false,
-                                CreateNoWindow = true,
-                                RedirectStandardOutput = true,
-                                RedirectStandardError = true
+                                CreateNoWindow = true
                             };
                             using (var p = Process.Start(psi))
                             {
@@ -173,7 +171,12 @@ namespace ApexConnect.Services
                         };
                         using (var p = Process.Start(psi))
                         {
-                            if (p != null) p.WaitForExit(3000);
+                            if (p != null)
+                            {
+                                p.WaitForExit(3000);
+                                if (p.HasExited && p.ExitCode != 0 && !NetworkFixerService.IsAdministrator())
+                                    LoggerService.Warn("Для удаления задачи автозапуска Планировщика Windows требуются права администратора.");
+                            }
                         }
                     }
                     catch { }
@@ -206,14 +209,6 @@ namespace ApexConnect.Services
                 var conflicts = DiagnosticsService.ScanJavelinAndSystemConflicts();
                 foreach (var c in conflicts)
                 {
-                    bool isZapretOrWinDivert =
-                        (c.TargetId != null && c.TargetId.IndexOf("WinDivert", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                        string.Equals(c.TargetId, "winws", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(c.TargetId, "zapret", StringComparison.OrdinalIgnoreCase);
-
-                    if (!config.AutoPauseZapretForApex && isZapretOrWinDivert)
-                        continue;
-
                     if (c.Type == "Driver/Service" || (c.Type == "Process" && c.TargetId != "vgtray"))
                     {
                         try { NetworkFixerService.FixConflict(c); } catch { }
@@ -281,7 +276,9 @@ namespace ApexConnect.Services
                 clean = clean.Substring(2);
             }
 
-            bool validHex = clean.Length == 32;
+            bool validHex = prefix == "ee"
+                ? (clean.Length >= 32 && (clean.Length % 2) == 0)
+                : (clean.Length == 32);
             if (validHex)
             {
                 foreach (char ch in clean)
@@ -294,7 +291,9 @@ namespace ApexConnect.Services
                 }
             }
 
-            return prefix + (validHex ? clean : defaultSecret);
+            if (!validHex)
+                return "dd" + defaultSecret;
+            return prefix + clean;
         }
 
         public static string BuildTelegramMtprotoUri(int port, string secretHex)
@@ -446,9 +445,6 @@ namespace ApexConnect.Services
                     dict = new Dictionary<string, object>();
 
                 dict["SKIP_HOST_UPDATE"] = true;
-                string dir = Path.GetDirectoryName(settingsPath);
-                if (!Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
                 File.WriteAllText(settingsPath, serializer.Serialize(dict));
             }
             catch { }

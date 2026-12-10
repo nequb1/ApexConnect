@@ -85,7 +85,6 @@ namespace ApexConnect.Services
             public IPAddress Ip { get; set; }
             public int OkCount { get; set; }
             public int AvgMs { get; set; }
-            public int MinMs { get; set; }
             public int JitterMs { get; set; }
             public double Score { get { return (3 - OkCount) * 10000.0 + AvgMs + (JitterMs * 0.5); } }
         }
@@ -233,7 +232,7 @@ namespace ApexConnect.Services
             lock (RngLock)
                 SharedRng.GetBytes(dst);
         }
-        private const int MaxHealthyHandshakeMs = 600;
+        private const int MaxHealthyHandshakeMs = 1200;
         private static long _lastAutoReprobeTicks;
 
         private static readonly ConcurrentDictionary<int, WsAttemptCandidate> _lastWorkingRoutePerDc =
@@ -246,15 +245,11 @@ namespace ApexConnect.Services
         private CancellationTokenSource _cts;
         private AppConfig _config = new AppConfig();
         private long _wsTunnels;
-        private static volatile string _currentRouteDisplay = "подбор...";
-        private static volatile int _lastConnectLatencyMs;
 
         public bool IsRunning { get; private set; }
         public int ListenPort { get; private set; }
         public long ActiveWsTunnels { get { return Interlocked.Read(ref _wsTunnels); } }
         public int VerifiedCfCount { get { return _verifiedCfDomains.Count; } }
-        public string CurrentRouteDisplay { get { return _currentRouteDisplay; } }
-        public int LastConnectLatencyMs { get { return _lastConnectLatencyMs; } }
         public int BestCfLatencyMs
         {
             get
@@ -281,7 +276,23 @@ namespace ApexConnect.Services
             _cts = new CancellationTokenSource();
 
             int port = _config.TgWsPort > 1024 && _config.TgWsPort < 65535 ? _config.TgWsPort : 1443;
-            for (int attempt = 0; attempt < 5; attempt++)
+            // Retry the configured port briefly on rapid restarts so Telegram Desktop doesn't lose its 127.0.0.1:1443 route
+            for (int retry = 0; retry < 3 && _listener == null; retry++)
+            {
+                try
+                {
+                    _listener = new TcpListener(IPAddress.Loopback, port);
+                    _listener.Start();
+                    ListenPort = port;
+                    break;
+                }
+                catch
+                {
+                    _listener = null;
+                    if (retry < 2) Thread.Sleep(150);
+                }
+            }
+            for (int attempt = 1; attempt < 5 && _listener == null; attempt++)
             {
                 try
                 {
@@ -315,7 +326,7 @@ namespace ApexConnect.Services
             var cts = Interlocked.Exchange(ref _cts, null);
             try { if (cts != null) cts.Cancel(); } catch { }
             try { if (_listener != null) _listener.Stop(); } catch { }
-            try { if (cts != null) cts.Dispose(); } catch { }
+            // Do not dispose cts synchronously while detached connection tasks may still call CreateLinkedTokenSource(ct)
             IsRunning = false;
             LoggerService.Info("TG WS Proxy остановлен.");
         }
@@ -396,8 +407,6 @@ namespace ApexConnect.Services
             }
             if (list != null && list.Count > 0)
             {
-                _currentRouteDisplay = string.Format("{0} ({1} мс)", list[0].Domain, list[0].LatencyMs);
-                _lastConnectLatencyMs = list[0].LatencyMs;
                 sb.AppendFormat("CF-доменов: {0}. Топ: ", list.Count);
                 int top = Math.Min(3, list.Count);
                 for (int i = 0; i < top; i++)
@@ -451,7 +460,7 @@ namespace ApexConnect.Services
             if (verified != null && verified.Count > 0)
             {
                 CfDomainStatus top = verified[0];
-                string host = BuildCfHost(dc, false, top.Domain);
+                string host = BuildCfHost(dc, top.Domain);
                 var sw = Stopwatch.StartNew();
                 WsAttemptResult res = await TryOpenSingleWsAsync(
                     top.BestIp, host, host, top.Strategy, top.UseTls, dc, ct).ConfigureAwait(false);
@@ -550,8 +559,11 @@ namespace ApexConnect.Services
         {
             var map = new Dictionary<int, string>
             {
-                { 2, "149.154.167.220" },
+                { 1, "149.154.175.53" },
+                { 2, "149.154.167.51" },
+                { 3, "149.154.175.100" },
                 { 4, "149.154.167.220" },
+                { 5, "91.108.56.130" },
                 { 203, "91.105.192.100" }
             };
 
@@ -836,7 +848,6 @@ namespace ApexConnect.Services
                             return;
                         }
 
-                        _lastConnectLatencyMs = (int)routeSw.ElapsedMilliseconds;
                         using (wsStream)
                         using (var wsWriteLock = new SemaphoreSlim(1, 1))
                         {
@@ -1017,24 +1028,28 @@ namespace ApexConnect.Services
                 using (var http = new System.Net.Http.HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(1800) })
                 {
                     http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "tg-ws-proxy");
-                    string txt = await http.GetStringAsync("https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt").ConfigureAwait(false);
-                    var list = new List<string>();
-                    foreach (string line in txt.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    using (var resp = await http.GetAsync("https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt", ct).ConfigureAwait(false))
                     {
-                        string decoded = DecodeCfProxyDomain(line);
-                        if (!string.IsNullOrEmpty(decoded) && !list.Contains(decoded))
-                            list.Add(decoded);
-                    }
-                    if (list.Count > 0)
-                    {
-                        _cachedCfDomains = list;
-                        _cfCacheTime = DateTime.UtcNow;
-                        string sample = list.Count >= 2 ? (list[0] + ", " + list[1]) : list[0];
-                        LoggerService.Info(string.Format("TG WS: загружено {0} CF-прокси доменов ({1}...).", list.Count, sample));
-                    }
-                    else
-                    {
-                        LoggerService.Warn("TG WS: файл cfproxy-domains.txt пуст, используем встроенный пул.");
+                        resp.EnsureSuccessStatusCode();
+                        string txt = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        var list = new List<string>();
+                        foreach (string line in txt.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            string decoded = DecodeCfProxyDomain(line);
+                            if (!string.IsNullOrEmpty(decoded) && !list.Contains(decoded))
+                                list.Add(decoded);
+                        }
+                        if (list.Count > 0)
+                        {
+                            _cachedCfDomains = list;
+                            _cfCacheTime = DateTime.UtcNow;
+                            string sample = list.Count >= 2 ? (list[0] + ", " + list[1]) : list[0];
+                            LoggerService.Info(string.Format("TG WS: загружено {0} CF-прокси доменов ({1}...).", list.Count, sample));
+                        }
+                        else
+                        {
+                            LoggerService.Warn("TG WS: файл cfproxy-domains.txt пуст, используем встроенный пул.");
+                        }
                     }
                 }
             }
@@ -1066,9 +1081,12 @@ namespace ApexConnect.Services
                 if (cfDomains.Count == 0)
                     return;
 
-                // Benchmark all Anycast edge IPs over 3 consecutive rounds to rank by lowest ping + lowest jitter + 100% stability
-                string sampleHost = "kws2." + cfDomains[0];
-                var stableEdges = await BenchmarkStableEdgeIpsAsync(sampleHost, ct).ConfigureAwait(false);
+                // Benchmark all Anycast edge IPs over 3 consecutive rounds; fallback to next CF domains if cfDomains[0] yields 0 edges
+                var stableEdges = new List<EdgeStabilityResult>();
+                for (int d = 0; d < Math.Min(3, cfDomains.Count) && stableEdges.Count == 0 && !ct.IsCancellationRequested; d++)
+                {
+                    stableEdges = await BenchmarkStableEdgeIpsAsync("kws2." + cfDomains[d], ct).ConfigureAwait(false);
+                }
                 _rankedEdges = stableEdges;
 
                 if (stableEdges.Count > 0)
@@ -1108,9 +1126,19 @@ namespace ApexConnect.Services
                 }
 
                 working.Sort((a, b) => a.LatencyMs.CompareTo(b.LatencyMs));
-                _verifiedCfDomains = working;
                 if (working.Count > 0)
+                {
+                    _verifiedCfDomains = working;
                     _verifiedCfTime = DateTime.UtcNow;
+                    if (forceRefresh)
+                        _lastWorkingRoutePerDc.Clear();
+                }
+                else if (forceRefresh)
+                {
+                    _verifiedCfDomains = new List<CfDomainStatus>();
+                    _verifiedCfTime = DateTime.UtcNow;
+                    _lastWorkingRoutePerDc.Clear();
+                }
 
                 if (working.Count > 0)
                 {
@@ -1194,7 +1222,6 @@ namespace ApexConnect.Services
                 Ip = ip,
                 OkCount = ok,
                 AvgMs = sumMs / ok,
-                MinMs = minMs,
                 JitterMs = maxMs - minMs
             };
         }
@@ -1213,12 +1240,15 @@ namespace ApexConnect.Services
                     }
                 }
 
-                var ips = await DohResolver.ResolveWithSystemFallbackAsync(host2, ct).ConfigureAwait(false);
-                if (ips.Count == 0)
-                    ips = await DohResolver.ResolveWithSystemFallbackAsync(cfDom, ct).ConfigureAwait(false);
-                foreach (IPAddress ip in ips)
+                if (probeIps.Count < 4)
                 {
-                    if (!probeIps.Contains(ip) && probeIps.Count < 4) probeIps.Add(ip);
+                    var ips = await DohResolver.ResolveWithSystemFallbackAsync(host2, ct).ConfigureAwait(false);
+                    if (ips.Count == 0)
+                        ips = await DohResolver.ResolveWithSystemFallbackAsync(cfDom, ct).ConfigureAwait(false);
+                    foreach (IPAddress ip in ips)
+                    {
+                        if (!probeIps.Contains(ip) && probeIps.Count < 4) probeIps.Add(ip);
+                    }
                 }
                 foreach (string altStr in AltCloudflareAnycastIps)
                 {
@@ -1254,15 +1284,21 @@ namespace ApexConnect.Services
                         try { r = await finished.ConfigureAwait(false); } catch { }
                         if (r != null && r.Stream != null)
                         {
-                            if (winner == null)
+                            winner = r;
+                            sw.Stop();
+                            probeCts.Cancel();
+                            foreach (var rem in tasks)
                             {
-                                winner = r;
-                                probeCts.Cancel();
+                                var unused = rem.ContinueWith(t =>
+                                {
+                                    if (!t.IsFaulted && !t.IsCanceled && t.Result != null && t.Result.Stream != null)
+                                    {
+                                        try { t.Result.Stream.Dispose(); } catch { }
+                                    }
+                                    else { var ignored = t.Exception; }
+                                }, TaskContinuationOptions.ExecuteSynchronously);
                             }
-                            else
-                            {
-                                try { r.Stream.Dispose(); } catch { }
-                            }
+                            break;
                         }
                     }
                 }
@@ -1302,23 +1338,23 @@ namespace ApexConnect.Services
             return null;
         }
 
-        private static string BuildCfHost(int dc, bool isMedia, string cfDom)
+        private static string BuildCfHost(int dc, string cfDom)
         {
             // CF proxy pool only maps kws1..kws5 and kws203 (no kws*-1 subdomains).
             return dc == 203 ? ("kws203." + cfDom) : string.Format("kws{0}.{1}", dc, cfDom);
         }
 
-        private static void TriggerBackgroundReprobe(int signedDc, int slowRttMs)
+        private static void TriggerBackgroundReprobe(int signedDc, int slowRttMs, CancellationToken ct)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
             long prevTicks = Interlocked.Read(ref _lastAutoReprobeTicks);
-            if (TimeSpan.FromTicks(nowTicks - prevTicks).TotalSeconds < 30 ||
+            if (TimeSpan.FromTicks(nowTicks - prevTicks).TotalSeconds < 120 ||
                 Interlocked.CompareExchange(ref _lastAutoReprobeTicks, nowTicks, prevTicks) != prevTicks)
                 return;
 
             LoggerService.Info(string.Format("TG WS: узел к DC{0} отвечает медленно ({1} мс > {2} мс) — перепроверяю более быстрые альтернативы...",
                 signedDc, slowRttMs, MaxHealthyHandshakeMs));
-            Task.Run(() => ProbeAllCfDomainsAsync(CancellationToken.None, true));
+            Task.Run(() => ProbeAllCfDomainsAsync(ct, true));
         }
 
         private static async Task<Stream> OpenTelegramWsStreamAsync(int signedDc, AppConfig config, CancellationToken ct)
@@ -1345,7 +1381,7 @@ namespace ApexConnect.Services
                     {
                         WsAttemptCandidate slowRemoved;
                         _lastWorkingRoutePerDc.TryRemove(signedDc, out slowRemoved);
-                        TriggerBackgroundReprobe(signedDc, rtt);
+                        TriggerBackgroundReprobe(signedDc, rtt, ct);
                     }
                     return cachedRes.Stream;
                 }
@@ -1355,7 +1391,6 @@ namespace ApexConnect.Services
 
             // 2. Try verified CF domains FIRST sorted by lowest measured ping/RTT (plus explicit user DC override if configured)
             var primaryWave = new List<WsAttemptCandidate>();
-            bool hasVerifiedCf = false;
 
             string primaryHost = dc == 203
                 ? "kws203.web.telegram.org"
@@ -1368,13 +1403,12 @@ namespace ApexConnect.Services
             var verifiedCopy = _verifiedCfDomains;
             if (verifiedCopy != null && verifiedCopy.Count > 0)
             {
-                hasVerifiedCf = true;
                 int limit = Math.Min(6, verifiedCopy.Count);
                 for (int i = 0; i < limit; i++)
                 {
                     CfDomainStatus cf = verifiedCopy[i];
                     if (dc == 203 && !cf.Supports203) continue;
-                    string cfHost = BuildCfHost(dc, isMedia, cf.Domain);
+                    string cfHost = BuildCfHost(dc, cf.Domain);
                     IPAddress targetIp = cf.BestIp;
                     if (targetIp == null)
                     {
@@ -1426,12 +1460,11 @@ namespace ApexConnect.Services
                     return winner;
             }
 
-            // 3. Fallback: try direct DC WS IPs if CF primary wave didn't match or wasn't warm yet
+            // 3. Fallback: try direct DC WS IPs whenever primary CF wave didn't yield a working connection
             var directIps = new List<IPAddress>();
             if (hasUserMappedDc)
                 directIps.Add(mappedIp);
 
-            if (!hasVerifiedCf || primaryWave.Count == 0)
             {
                 var resolvedDirect = await DohResolver.ResolveWithSystemFallbackAsync(primaryHost, ct).ConfigureAwait(false);
                 foreach (IPAddress rip in resolvedDirect)
@@ -1493,7 +1526,7 @@ namespace ApexConnect.Services
                 {
                     foreach (string cfDom in allCf)
                     {
-                        string cfHost = BuildCfHost(dc, isMedia, cfDom);
+                        string cfHost = BuildCfHost(dc, cfDom);
                         expandedWave.Add(new WsAttemptCandidate { Ip = altEdge, Sni = cfHost, HttpHost = cfHost, Strategy = DpiStrategy.Direct, UseTls = true, CfDomainTag = cfDom });
                         expandedWave.Add(new WsAttemptCandidate { Ip = altEdge, Sni = cfHost, HttpHost = cfHost, Strategy = DpiStrategy.Direct, UseTls = false, CfDomainTag = cfDom });
                     }
@@ -1519,7 +1552,7 @@ namespace ApexConnect.Services
         {
             try
             {
-                string cfHost = BuildCfHost(dc, isMedia, cfDom);
+                string cfHost = BuildCfHost(dc, cfDom);
                 var ips = await DohResolver.ResolveWithSystemFallbackAsync(cfHost, ct).ConfigureAwait(false);
                 if (ips.Count == 0)
                     ips = await DohResolver.ResolveWithSystemFallbackAsync(cfDom, ct).ConfigureAwait(false);
@@ -1579,21 +1612,25 @@ namespace ApexConnect.Services
 
                         if (res != null && res.Stream != null)
                         {
-                            if (winner == null)
+                            winner = res.Stream;
+                            waveCts.Cancel();
+                            if (res.Candidate != null)
                             {
-                                winner = res.Stream;
-                                waveCts.Cancel();
-                                if (res.Candidate != null)
+                                _lastWorkingRoutePerDc[signedDc] = res.Candidate;
+                            }
+                            LoggerService.Info(string.Format("{0} [{1} мс]", res.Label, raceSw.ElapsedMilliseconds));
+                            foreach (var rem in tasks)
+                            {
+                                var unused = rem.ContinueWith(t =>
                                 {
-                                    _lastWorkingRoutePerDc[signedDc] = res.Candidate;
-                                    _currentRouteDisplay = string.Format("{0} ({1} мс)", res.Candidate.HttpHost, raceSw.ElapsedMilliseconds);
-                                }
-                                LoggerService.Info(string.Format("{0} [{1} мс]", res.Label, raceSw.ElapsedMilliseconds));
+                                    if (!t.IsFaulted && !t.IsCanceled && t.Result != null && t.Result.Stream != null)
+                                    {
+                                        try { t.Result.Stream.Dispose(); } catch { }
+                                    }
+                                    else { var ignored = t.Exception; }
+                                }, TaskContinuationOptions.ExecuteSynchronously);
                             }
-                            else
-                            {
-                                try { res.Stream.Dispose(); } catch { }
-                            }
+                            break;
                         }
                         else if (res != null && !string.IsNullOrEmpty(res.ErrorReason) && diagReasons.Count < 8)
                         {
@@ -1619,7 +1656,7 @@ namespace ApexConnect.Services
             CancellationToken ct,
             WsAttemptCandidate candidateRef = null)
         {
-            TcpClient tcp = new TcpClient { NoDelay = true };
+            TcpClient tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
             SslStream ssl = null;
             string errReason = null;
             int port = useTls ? 443 : 80;
@@ -1710,31 +1747,39 @@ namespace ApexConnect.Services
             await stream.WriteAsync(reqBytes, 0, reqBytes.Length, ct).ConfigureAwait(false);
             await stream.FlushAsync(ct).ConfigureAwait(false);
 
+            // Read HTTP 101 headers byte-by-byte so any piggybacked WebSocket frames after \r\n\r\n stay intact in stream
             byte[] buf = new byte[4096];
             int total = 0;
+            bool headerEndFound = false;
             using (var wsReadCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 wsReadCts.CancelAfter(2200);
+                Task deadlineTask = Task.Delay(2200, wsReadCts.Token);
                 while (total < buf.Length)
                 {
-                    using (var stepDelayCts = CancellationTokenSource.CreateLinkedTokenSource(wsReadCts.Token))
+                    Task<int> readTask = stream.ReadAsync(buf, total, 1, wsReadCts.Token);
+                    if (await Task.WhenAny(readTask, deadlineTask).ConfigureAwait(false) != readTask)
                     {
-                        Task<int> readTask = stream.ReadAsync(buf, total, buf.Length - total, wsReadCts.Token);
-                        if (await Task.WhenAny(readTask, Task.Delay(2200, stepDelayCts.Token)).ConfigureAwait(false) != readTask)
-                        {
-                            stepDelayCts.Cancel();
-                            ObserveFaulted(readTask);
-                            return "WS таймаут";
-                        }
-                        stepDelayCts.Cancel();
-                        int n = await readTask.ConfigureAwait(false);
-                        if (n <= 0) return "WS EOF";
-                        total += n;
-                        if (Encoding.ASCII.GetString(buf, 0, total).IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0)
-                            break;
+                        ObserveFaulted(readTask);
+                        return "WS таймаут";
+                    }
+                    int n = await readTask.ConfigureAwait(false);
+                    if (n <= 0) return "WS EOF";
+                    total += n;
+                    if (total >= 4 &&
+                        buf[total - 4] == (byte)'\r' &&
+                        buf[total - 3] == (byte)'\n' &&
+                        buf[total - 2] == (byte)'\r' &&
+                        buf[total - 1] == (byte)'\n')
+                    {
+                        headerEndFound = true;
+                        break;
                     }
                 }
+                wsReadCts.Cancel();
             }
+            if (!headerEndFound)
+                return "WS заголовок > 4KB";
             string resp = Encoding.ASCII.GetString(buf, 0, total);
             if (resp.StartsWith("HTTP/1.1 101", StringComparison.OrdinalIgnoreCase))
                 return "OK";
@@ -1905,19 +1950,22 @@ namespace ApexConnect.Services
                     await remoteStream.FlushAsync(ct).ConfigureAwait(false);
                     sw.Stop();
 
-                    _currentRouteDisplay = string.Format("Резерв {0} ({1} мс)", entry.DisplayName, sw.ElapsedMilliseconds);
-                    _lastConnectLatencyMs = (int)sw.ElapsedMilliseconds;
                     LoggerService.Info(string.Format("TG Failover -> DC{0} через внешний прокси {1} ({2} мс)", signedDc, entry.DisplayName, sw.ElapsedMilliseconds));
 
-                    await RunLinkedPumpsAsync(
-                        () =>
-                        {
-                            try { upstreamTcp.Close(); } catch { }
-                            try { clientStream.Close(); } catch { }
-                        },
-                        pCt => PumpReencryptedTcpAsync(clientStream, clientDec, remoteStream, wsOutEnc, pCt),
-                        pCt => PumpReencryptedTcpAsync(remoteStream, wsOutDec, clientStream, clientEnc, pCt),
-                        ct).ConfigureAwait(false);
+                    // Once the tunnel is established and pumping, never retry another proxy with mutated AES-CTR ciphers / closed clientStream
+                    try
+                    {
+                        await RunLinkedPumpsAsync(
+                            () =>
+                            {
+                                try { upstreamTcp.Close(); } catch { }
+                                try { clientStream.Close(); } catch { }
+                            },
+                            pCt => PumpReencryptedTcpAsync(clientStream, clientDec, remoteStream, wsOutEnc, pCt),
+                            pCt => PumpReencryptedTcpAsync(remoteStream, wsOutDec, clientStream, clientEnc, pCt),
+                            ct).ConfigureAwait(false);
+                    }
+                    catch { }
                     return true;
                 }
                 catch

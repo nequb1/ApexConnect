@@ -232,51 +232,59 @@ namespace ApexConnect.Services
             return AddUserDomains(new[] { norm }, isExclude) > 0;
         }
 
+        private static readonly object ListFileLock = new object();
+
         public static int AddUserDomains(IEnumerable<string> rawDomains, bool isExclude)
         {
             if (rawDomains == null) return 0;
             EmbeddedZapretEngine.EnsureExtracted();
-            if (!Directory.Exists(ListsDir))
-                Directory.CreateDirectory(ListsDir);
-
-            string targetPath = isExclude ? UserExcludePath : UserIncludePath;
-            string oppositePath = isExclude ? UserIncludePath : UserExcludePath;
-
-            var targetList = ReadDomainList(targetPath);
-            var oppositeList = ReadDomainList(oppositePath);
-            var targetSet = new HashSet<string>(targetList, StringComparer.OrdinalIgnoreCase);
-            int added = 0;
-
-            foreach (string raw in rawDomains)
+            lock (ListFileLock)
             {
-                string norm = NormalizeDomain(raw);
-                if (norm == null) continue;
-                oppositeList.RemoveAll(x => string.Equals(x, norm, StringComparison.OrdinalIgnoreCase));
-                if (targetSet.Add(norm))
-                {
-                    targetList.Add(norm);
-                    added++;
-                }
-            }
+                if (!Directory.Exists(ListsDir))
+                    Directory.CreateDirectory(ListsDir);
 
-            WriteDomainList(targetPath, targetList);
-            WriteDomainList(oppositePath, oppositeList);
-            return added;
+                string targetPath = isExclude ? UserExcludePath : UserIncludePath;
+                string oppositePath = isExclude ? UserIncludePath : UserExcludePath;
+
+                var targetList = ReadDomainList(targetPath);
+                var oppositeList = ReadDomainList(oppositePath);
+                var targetSet = new HashSet<string>(targetList.Select(x => x.TrimStart('^')), StringComparer.OrdinalIgnoreCase);
+                int added = 0;
+                int removedOpposite = 0;
+
+                foreach (string raw in rawDomains)
+                {
+                    string norm = NormalizeDomain(raw);
+                    if (norm == null) continue;
+                    removedOpposite += oppositeList.RemoveAll(x => string.Equals(x.TrimStart('^'), norm, StringComparison.OrdinalIgnoreCase));
+                    if (targetSet.Add(norm))
+                    {
+                        targetList.Add(norm);
+                        added++;
+                    }
+                }
+
+                if (added > 0 && !WriteDomainList(targetPath, targetList))
+                    return 0;
+                if (removedOpposite > 0)
+                    WriteDomainList(oppositePath, oppositeList);
+                return added;
+            }
         }
 
         public static bool RemoveUserDomain(string domain, bool isExclude)
         {
             string norm = NormalizeDomain(domain);
             if (norm == null) return false;
-            string targetPath = isExclude ? UserExcludePath : UserIncludePath;
-            var list = ReadDomainList(targetPath);
-            int removed = list.RemoveAll(x => string.Equals(x, norm, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0)
+            lock (ListFileLock)
             {
-                WriteDomainList(targetPath, list);
-                return true;
+                string targetPath = isExclude ? UserExcludePath : UserIncludePath;
+                var list = ReadDomainList(targetPath);
+                int removed = list.RemoveAll(x => string.Equals(x.TrimStart('^'), norm, StringComparison.OrdinalIgnoreCase));
+                if (removed > 0)
+                    return WriteDomainList(targetPath, list);
+                return false;
             }
-            return false;
         }
 
         public static int AddAllZapretCatalogDomains()
@@ -308,12 +316,13 @@ namespace ApexConnect.Services
                 return list;
             try
             {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
                 {
                     string t = (line ?? "").Trim();
                     if (string.IsNullOrEmpty(t) || t.StartsWith("#"))
                         continue;
-                    if (!list.Contains(t, StringComparer.OrdinalIgnoreCase))
+                    if (seen.Add(t))
                         list.Add(t);
                 }
             }
@@ -321,7 +330,7 @@ namespace ApexConnect.Services
             return list;
         }
 
-        private static void WriteDomainList(string path, List<string> domains)
+        private static bool WriteDomainList(string path, List<string> domains)
         {
             try
             {
@@ -332,8 +341,13 @@ namespace ApexConnect.Services
                     ? string.Join(Environment.NewLine, domains) + Environment.NewLine
                     : "";
                 File.WriteAllText(path, content, new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LoggerService.Warn("Не удалось сохранить список доменов (" + Path.GetFileName(path) + "): " + ex.Message);
+                return false;
+            }
         }
     }
 }

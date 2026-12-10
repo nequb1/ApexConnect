@@ -56,7 +56,7 @@ namespace ApexConnect
 
             const string mutexName = @"Local\ApexConnect_SingleInstance_Mutex";
             bool alreadyRunning = false;
-            int waitAttempts = noElevate ? 25 : 2;
+            int waitAttempts = noElevate ? 80 : 2;
             for (int i = 0; i < waitAttempts; i++)
             {
                 alreadyRunning = false;
@@ -138,11 +138,28 @@ namespace ApexConnect
             }
             if (!createdNew)
             {
-                MessageBox.Show(
-                    "ApexConnect уже запущен!\nПроверьте открытое окно или панель задач (чтобы не занимать повторно порты 18080 и 1443).",
-                    "ApexConnect",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+                try { if (_singleInstanceMutex != null) { _singleInstanceMutex.Dispose(); _singleInstanceMutex = null; } } catch { }
+                if (!startMinimized)
+                {
+                    bool signaled = false;
+                    try
+                    {
+                        using (EventWaitHandle showEv = EventWaitHandle.OpenExisting(ShowWindowEventName))
+                        {
+                            signaled = showEv.Set();
+                        }
+                    }
+                    catch { }
+
+                    if (!signaled)
+                    {
+                        MessageBox.Show(
+                            "ApexConnect уже запущен!\nПроверьте открытое окно или панель задач (чтобы не занимать повторно порты 18080 и 1443).",
+                            "ApexConnect",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
+                }
                 return;
             }
 

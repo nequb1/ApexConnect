@@ -122,7 +122,7 @@ namespace ApexConnect.Services
 
             try
             {
-                RunNetsh(string.Format("dns add encryption server={0} dohtemplate={1} autoupgrade=yes udpfallback=no", dnsIp, dohTemplate), true);
+                RunNetsh(string.Format("dns add encryption server={0} dohtemplate={1} autoupgrade=yes udpfallback=yes", dnsIp, dohTemplate), true);
             }
             catch { }
         }
@@ -190,32 +190,28 @@ namespace ApexConnect.Services
             if (!File.Exists(HostsPath))
                 return new List<string>();
 
+            string[] allLines = File.ReadAllLines(HostsPath);
             var result = new List<string>();
-            bool insideBlock = false;
-
-            foreach (string line in File.ReadAllLines(HostsPath))
+            bool inBlock = false;
+            for (int i = 0; i < allLines.Length; i++)
             {
-                if (line.Trim() == BeginMarker)
+                string line = allLines[i];
+                string trimmed = line.Trim();
+                if (trimmed == BeginMarker)
                 {
-                    insideBlock = true;
+                    inBlock = true;
                     continue;
                 }
-                if (line.Trim() == EndMarker)
+                if (trimmed == EndMarker)
                 {
-                    insideBlock = false;
+                    inBlock = false;
                     continue;
                 }
-                if (insideBlock) continue;
+                if (inBlock)
+                    continue;
 
-                if (removeAllEaRespawn && !line.TrimStart().StartsWith("#"))
-                {
-                    if (line.IndexOf("respawn.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        line.IndexOf("ea.com", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        line.IndexOf("split.io", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        continue;
-                    }
-                }
+                if (removeAllEaRespawn && IsEaRespawnHostsLine(line))
+                    continue;
 
                 result.Add(line);
             }
@@ -224,6 +220,25 @@ namespace ApexConnect.Services
                 result.RemoveAt(result.Count - 1);
 
             return result;
+        }
+
+        internal static bool IsEaRespawnHostsLine(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return false;
+            string t = line.TrimStart();
+            if (t.StartsWith("#")) return false;
+            int hash = t.IndexOf('#');
+            if (hash >= 0) t = t.Substring(0, hash);
+            string[] tokens = t.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 1; i < tokens.Length; i++)
+            {
+                string h = tokens[i].TrimEnd('.').ToLowerInvariant();
+                if (h == "ea.com" || h.EndsWith(".ea.com") ||
+                    h == "respawn.com" || h.EndsWith(".respawn.com") ||
+                    h == "split.io" || h.EndsWith(".split.io"))
+                    return true;
+            }
+            return false;
         }
 
         public static void FixConflict(ConflictItem item)
@@ -369,10 +384,9 @@ namespace ApexConnect.Services
 
         public static void ApplyBrowserQuicPolicy(bool disableQuic)
         {
-            if (!IsAdministrator())
-                return;
-
-            RegistryKey[] hives = { Registry.LocalMachine, Registry.CurrentUser };
+            RegistryKey[] hives = IsAdministrator()
+                ? new[] { Registry.LocalMachine, Registry.CurrentUser }
+                : new[] { Registry.CurrentUser };
             string[] policyPaths =
             {
                 @"SOFTWARE\Policies\Google\Chrome",
@@ -393,7 +407,8 @@ namespace ApexConnect.Services
                                     key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
                                     key.SetValue("PostQuantumKeyAgreementEnabled", 0, RegistryValueKind.DWord);
                                     key.SetValue("DnsOverHttpsMode", "automatic", RegistryValueKind.String);
-                                    key.SetValue("DnsOverHttpsTemplates", "https://1.0.0.1/dns-query{?dns}", RegistryValueKind.String);
+                                    // Fast Cloudflare 1.0.0.1 primary (~84ms) + dns.google fallback (supports EDNS Client Subnet)
+                                    key.SetValue("DnsOverHttpsTemplates", "https://1.0.0.1/dns-query{?dns} https://dns.google/dns-query{?dns}", RegistryValueKind.String);
                                 }
                             }
                         }

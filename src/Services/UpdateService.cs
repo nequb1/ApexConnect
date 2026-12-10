@@ -26,8 +26,8 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "3.0.9";
-        public const string DisplayVersion = "3.0.9";
+        public const string CurrentVersion = "4.0.0";
+        public const string DisplayVersion = "4.0.0";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
@@ -230,6 +230,8 @@ namespace ApexConnect.Services
 
             int pid = Process.GetCurrentProcess().Id;
             string cmdPath = Path.Combine(updateDir, "apply_update.cmd");
+            string exeDir = Path.GetDirectoryName(currentExe) ?? "";
+            bool needsExeAdmin = !NetworkFixerService.IsAdministrator() && IsProtectedInstallDir(exeDir);
 
             string script = string.Format(
                 "@echo off\r\n" +
@@ -240,22 +242,36 @@ namespace ApexConnect.Services
                 "  ping 127.0.0.1 -n 2 > nul\r\n" +
                 "  goto waitloop\r\n" +
                 ")\r\n" +
-                "copy /y \"{1}\" \"{2}\" > nul\r\n" +
-                "del /f /q \"{1}\" > nul 2>&1\r\n" +
+                "set RETRIES=0\r\n" +
+                ":copyloop\r\n" +
+                "copy /y \"{1}\" \"{2}\" > nul 2>&1\r\n" +
+                "if not errorlevel 1 (\r\n" +
+                "  del /f /q \"{1}\" > nul 2>&1\r\n" +
+                "  goto launch\r\n" +
+                ")\r\n" +
+                "set /a RETRIES+=1\r\n" +
+                "if %RETRIES% LSS 6 (\r\n" +
+                "  ping 127.0.0.1 -n 2 > nul\r\n" +
+                "  goto copyloop\r\n" +
+                ")\r\n" +
+                ":launch\r\n" +
                 "start \"\" \"{2}\"\r\n" +
                 "del \"%~f0\"\r\n",
                 pid, newExe, currentExe);
 
             File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
 
-            using (Process p = Process.Start(new ProcessStartInfo
+            var cmdPsi = new ProcessStartInfo
             {
                 FileName = "cmd.exe",
                 Arguments = "/c \"" + cmdPath + "\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
+                UseShellExecute = needsExeAdmin,
+                CreateNoWindow = !needsExeAdmin,
                 WindowStyle = ProcessWindowStyle.Hidden
-            })) { }
+            };
+            if (needsExeAdmin)
+                cmdPsi.Verb = "runas";
+            using (Process p = Process.Start(cmdPsi)) { }
         }
 
         private static async Task<int> ReadChunkWithStallTimeoutAsync(Stream src, byte[] buf, int stallMs, CancellationToken ct)

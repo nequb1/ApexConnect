@@ -135,7 +135,7 @@ namespace ApexConnect.Models
             EnableTgWsProxy = true;
             TgWsPort = 1443;
             TgWsSecret = "e667e2a08249e263573165bad243eca0";
-            TgDcMappings = "2:149.154.167.220\n4:149.154.167.220";
+            TgDcMappings = "2:149.154.167.51\n4:149.154.167.220";
             UseSystemPac = true;
             UseDohInProxy = true;
             AutoFailover = true;
@@ -173,7 +173,7 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 13;
+            ConfigVersion = 14;
         }
 
         public int ConfigVersion { get; set; }

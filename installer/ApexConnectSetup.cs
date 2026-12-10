@@ -22,9 +22,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("3.0.9.0")]
-[assembly: AssemblyFileVersion("3.0.9.0")]
-[assembly: AssemblyInformationalVersion("3.0.9")]
+[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyFileVersion("4.0.0.0")]
+[assembly: AssemblyInformationalVersion("4.0.0")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +194,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "3.0.9";
+        private const string AppVersion = "4.0.0";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -1229,7 +1229,8 @@ namespace ApexConnectInstaller
                 {
                     if (_uninstallMachineScope && !IsAdministrator())
                     {
-                        if (RelaunchElevated("--uninstall")) return;
+                        RelaunchElevated("--uninstall", true);
+                        return;
                     }
                     _currentStep = 2;
                     RenderCurrentStep();
@@ -1247,7 +1248,8 @@ namespace ApexConnectInstaller
                 if (_installAllUsers && !IsAdministrator())
                 {
                     string extra = BuildElevatedArgs(true, null);
-                    if (RelaunchElevated(extra)) return;
+                    RelaunchElevated(extra, false);
+                    return;
                 }
                 _currentStep = 1;
                 RenderCurrentStep();
@@ -1264,7 +1266,8 @@ namespace ApexConnectInstaller
                 if (RequiresElevationForDir(targetDir) && !IsAdministrator())
                 {
                     string extra = BuildElevatedArgs(true, targetDir);
-                    if (RelaunchElevated(extra)) return;
+                    RelaunchElevated(extra, false);
+                    return;
                 }
                 _currentStep = 2;
                 RenderCurrentStep();
@@ -1319,7 +1322,7 @@ namespace ApexConnectInstaller
             return true;
         }
 
-        private bool RelaunchElevated(string extraArgs)
+        private void RelaunchElevated(string extraArgs, bool isUninstall)
         {
             try
             {
@@ -1331,12 +1334,13 @@ namespace ApexConnectInstaller
                     Verb = "runas"
                 })) { }
                 Close();
-                return true;
             }
             catch
             {
-                MessageBox.Show(this, "Не удалось получить права администратора. Выберите установку «Только для меня».", AppName, MessageBoxButton.OK, MessageBoxImage.Information);
-                return true;
+                string msg = isUninstall
+                    ? "Не удалось получить права администратора. Запустите удаление от имени администратора."
+                    : "Не удалось получить права администратора. Выберите установку «Только для меня».";
+                MessageBox.Show(this, msg, AppName, MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
 
@@ -1411,7 +1415,7 @@ namespace ApexConnectInstaller
                     SetProgress(65, "Файлы распакованы.", "✓ Скопированы ApexConnect.exe, .config и Uninstall.exe");
 
                     SetProgress(75, "Настройка прав администратора...", "→ Запись флага RUNASADMIN...");
-                    ApplyRunAsAdminFlag(targetExe, _optRunAsAdmin);
+                    ApplyRunAsAdminFlag(targetExe, _optRunAsAdmin, _installAllUsers);
                     SetProgress(80, "Права настроены.", _optRunAsAdmin ? "✓ Галочка «Запускать от имени администратора» включена" : "• Стандартные права запуска");
 
                     SetProgress(88, "Создание ярлыков...", "→ Создание ярлыков Windows...");
@@ -1476,16 +1480,18 @@ namespace ApexConnectInstaller
             {
                 await Task.Run(() =>
                 {
-                    SetProgress(15, "Остановка процессов...", "→ Завершение ApexConnect.exe и winws.exe...");
+                    SetProgress(15, "Остановка процессов и драйвера...", "→ Завершение ApexConnect.exe, winws2.exe и WinDivert...");
                     StopRunningProcesses();
-                    Thread.Sleep(250);
+                    StopWinDivertServices();
+                    Thread.Sleep(300);
 
                     string exePath = System.IO.Path.Combine(dir, "ApexConnect.exe");
                     string cfgPath = System.IO.Path.Combine(dir, "ApexConnect.exe.config");
 
-                    SetProgress(35, "Очистка автозапуска и прав...", "→ Удаление RUNASADMIN и задачи автозапуска...");
-                    ApplyRunAsAdminFlag(exePath, false);
+                    SetProgress(35, "Очистка автозапуска, PAC и политик...", "→ Удаление RUNASADMIN, PAC, политик браузера и автозапуска...");
+                    ApplyRunAsAdminFlag(exePath, false, true);
                     ConfigureAutostart(exePath, false);
+                    CleanupSystemPacAndBrowserPolicies();
 
                     SetProgress(55, "Удаление ярлыков...", "→ Очистка Рабочего стола и меню «Пуск»...");
                     DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"));
@@ -1665,20 +1671,94 @@ namespace ApexConnectInstaller
             }
         }
 
-        private static void ApplyRunAsAdminFlag(string exePath, bool enable)
+        private static void ApplyRunAsAdminFlag(string exePath, bool enable, bool allUsers = false)
+        {
+            RegistryKey[] hives = allUsers && IsAdministrator()
+                ? new[] { Registry.LocalMachine, Registry.CurrentUser }
+                : new[] { Registry.CurrentUser };
+            foreach (RegistryKey hive in hives)
+            {
+                try
+                {
+                    using (RegistryKey key = hive.CreateSubKey(AppCompatLayersKey))
+                    {
+                        if (key == null) continue;
+                        if (enable)
+                            key.SetValue(exePath, "~ RUNASADMIN", RegistryValueKind.String);
+                        else
+                            key.DeleteValue(exePath, false);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void StopWinDivertServices()
+        {
+            string[] names = { "WinDivert", "WinDivert1.4", "WinDivert64", "zapret" };
+            foreach (string name in names)
+            {
+                try
+                {
+                    using (var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "sc.exe",
+                        Arguments = string.Format("stop \"{0}\"", name),
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }))
+                    {
+                        if (p != null) p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void CleanupSystemPacAndBrowserPolicies()
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppCompatLayersKey))
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true))
                 {
-                    if (key == null) return;
-                    if (enable)
-                        key.SetValue(exePath, "~ RUNASADMIN", RegistryValueKind.String);
-                    else
-                        key.DeleteValue(exePath, false);
+                    if (key != null)
+                    {
+                        string pac = key.GetValue("AutoConfigURL") as string;
+                        if (!string.IsNullOrEmpty(pac) &&
+                            pac.IndexOf("127.0.0.1:", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            pac.IndexOf("/apex.pac", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            key.DeleteValue("AutoConfigURL", false);
+                        }
+                    }
                 }
             }
             catch { }
+
+            RegistryKey[] hives = IsAdministrator()
+                ? new[] { Registry.LocalMachine, Registry.CurrentUser }
+                : new[] { Registry.CurrentUser };
+            string[] policyPaths = { @"SOFTWARE\Policies\Google\Chrome", @"SOFTWARE\Policies\Microsoft\Edge" };
+            foreach (RegistryKey hive in hives)
+            {
+                foreach (string path in policyPaths)
+                {
+                    try
+                    {
+                        using (RegistryKey key = hive.OpenSubKey(path, true))
+                        {
+                            if (key != null)
+                            {
+                                key.DeleteValue("QuicAllowed", false);
+                                key.DeleteValue("PostQuantumKeyAgreementEnabled", false);
+                                key.DeleteValue("DnsOverHttpsMode", false);
+                                key.DeleteValue("DnsOverHttpsTemplates", false);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
         }
 
         private static void CreateShortcut(string lnkPath, string targetExe, string workDir, string args = "")
@@ -1790,6 +1870,7 @@ namespace ApexConnectInstaller
                 string dataDir = System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     AppName);
+                try { if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir); } catch { }
                 var cmds = new List<string>();
                 if (!string.IsNullOrWhiteSpace(installDir) && Directory.Exists(installDir))
                     cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", installDir.Replace("'", "''")));
@@ -1819,7 +1900,11 @@ namespace ApexConnectInstaller
                 if (!selfExe.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
                     return;
 
-                string cmd = string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" & rmdir \"{1}\"", selfExe, dir);
+                int pid = Process.GetCurrentProcess().Id;
+                // Wait until Uninstall.exe actually exits (user may read Finish screen) before deleting itself & folder
+                string cmd = string.Format(
+                    "/c for /L %i in (1,1,120) do (tasklist /FI \"PID eq {0}\" 2>nul | find \"{0}\" >nul && ping 127.0.0.1 -n 2 >nul || (del /f /q \"{1}\" & rmdir \"{2}\" & exit))",
+                    pid, selfExe, dir);
                 using (Process p = Process.Start(new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
@@ -1863,7 +1948,9 @@ namespace ApexConnectInstaller
                 {
                     using (Stream s = asm.GetManifestResourceStream(name))
                     {
-                        return BitmapFrame.Create(s);
+                        var frame = BitmapFrame.Create(s, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                        frame.Freeze();
+                        return frame;
                     }
                 }
             }
