@@ -39,30 +39,26 @@ namespace ApexConnect.Services
                                 cfg.AutoStartWithWindows = true;
                                 cfg.MinimizeToTrayOnClose = true;
                                 cfg.ConfigVersion = 3;
-                                SaveConfig(cfg);
                             }
                             if (cfg.ConfigVersion < 4)
                             {
                                 cfg.EnablePopularSites = true;
                                 cfg.ConfigVersion = 4;
-                                SaveConfig(cfg);
                             }
                             if (cfg.ConfigVersion < 5)
                             {
                                 cfg.AutoRefreshAlternativesHourly = true;
                                 cfg.ConfigVersion = 5;
-                                SaveConfig(cfg);
                             }
                             if (cfg.ConfigVersion < 6)
                             {
                                 cfg.DisableBrowserQuic = true;
                                 cfg.ConfigVersion = 6;
-                                SaveConfig(cfg);
                             }
                             if (cfg.ConfigVersion < 14)
                             {
-                                cfg.BuiltInDpiPreset = "ALT14 (v2)";
-                                cfg.YoutubeWsMode = "ws-4k";
+                                if (string.IsNullOrWhiteSpace(cfg.BuiltInDpiPreset)) cfg.BuiltInDpiPreset = "ALT14 (v2)";
+                                if (string.IsNullOrWhiteSpace(cfg.YoutubeWsMode)) cfg.YoutubeWsMode = "ws-4k";
                                 cfg.ConfigVersion = 14;
                                 SaveConfig(cfg);
                             }
@@ -87,10 +83,14 @@ namespace ApexConnect.Services
                         Directory.CreateDirectory(ConfigDir);
                     var serializer = new JavaScriptSerializer();
                     string json = serializer.Serialize(config);
-                    string tmpPath = ConfigPath + "." + Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-                    File.WriteAllText(tmpPath, json, new System.Text.UTF8Encoding(false));
-                    File.Copy(tmpPath, ConfigPath, true);
-                    try { File.Delete(tmpPath); } catch { }
+                    string tmpPath = ConfigPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllText(tmpPath, json, new System.Text.UTF8Encoding(false));
+                        if (File.Exists(ConfigPath)) File.Replace(tmpPath, ConfigPath, null);
+                        else File.Move(tmpPath, ConfigPath);
+                    }
+                    finally { try { File.Delete(tmpPath); } catch { } }
                 }
                 catch (Exception ex)
                 {

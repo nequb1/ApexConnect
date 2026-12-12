@@ -398,35 +398,26 @@ namespace ApexConnect.Services
                 {
                     try
                     {
-                        if (disableQuic)
+                        const string marker = "ApexConnectOwnsQuic";
+                        using (var key = disableQuic ? hive.CreateSubKey(path) : hive.OpenSubKey(path, true))
                         {
-                            using (var key = hive.CreateSubKey(path))
+                            if (key == null) continue;
+                            bool owned = object.Equals(key.GetValue(marker), 1);
+                            object current = key.GetValue("QuicAllowed");
+                            if (owned && (!disableQuic || !object.Equals(current, 0)))
                             {
-                                if (key != null)
-                                {
-                                    key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
-                                    key.SetValue("PostQuantumKeyAgreementEnabled", 0, RegistryValueKind.DWord);
-                                    key.SetValue("DnsOverHttpsMode", "automatic", RegistryValueKind.String);
-                                    // Fast Cloudflare 1.0.0.1 primary (~84ms) + dns.google fallback (supports EDNS Client Subnet)
-                                    key.SetValue("DnsOverHttpsTemplates", "https://1.0.0.1/dns-query{?dns} https://dns.google/dns-query{?dns}", RegistryValueKind.String);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            using (var key = hive.OpenSubKey(path, true))
-                            {
-                                if (key != null)
-                                {
+                                if (!disableQuic && object.Equals(current, 0))
                                     key.DeleteValue("QuicAllowed", false);
-                                    key.DeleteValue("PostQuantumKeyAgreementEnabled", false);
-                                    key.DeleteValue("DnsOverHttpsMode", false);
-                                    key.DeleteValue("DnsOverHttpsTemplates", false);
-                                }
+                                key.DeleteValue(marker, false);
+                            }
+                            if (disableQuic && current == null)
+                            {
+                                key.SetValue("QuicAllowed", 0, RegistryValueKind.DWord);
+                                key.SetValue(marker, 1, RegistryValueKind.DWord);
                             }
                         }
                     }
-                    catch { }
+                    catch (Exception ex) { LoggerService.Warn("QUIC: " + path + " — " + ex.Message); }
                 }
             }
         }

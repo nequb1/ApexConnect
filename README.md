@@ -1,10 +1,10 @@
-# ApexConnect v3.0.7
+# ApexConnect v4.0.1
 
-> **v3.0.7 — максимальная скорость 1440p/4K60 и полная проверка всех систем.** Режим `ws-4k` (родное 16 МБ TCP-окно Windows + `wsize=1` + `tcp_ts_up` + `fake_default_tls` + `--ipcache-lifetime=3600`) ускоряет видеопоток в 3 раза (до 240+ Мбит/с) при 100% надёжности на внешних серверах `googlevideo.com` в Chrome 145+ (`X25519MLKEM768`). Режим `ws-fake` также усилен `tcp_ts_up + fake_default_tls`, все 24 стратегии покрывают `list-google.txt` по QUIC и исключают DoH (`cloudflare-dns.com`, `1.0.0.1`), а браузерная политика автоматически включает DoH `https://1.0.0.1/dns-query{?dns}`.
+Проверка доступности и замер скорости выводятся отдельно. Короткий прямой замер не гарантирует воспроизведение в 4K. Низкая скорость сама по себе больше не запускает перебор режимов при старте. Ручной подбор WS временно перезапускает сетевой движок.
 
 Полностью самостоятельное приложение с графическим интерфейсом (WPF, Windows 10/11) в одном файле (`ApexConnect.exe`) и установщиком (`ApexConnectSetup.exe`) для запуска **Apex Legends (Steam)**, а также стабильной работы **YouTube, Discord и Telegram** без полноценного VPN и сторонних программ.
 
-## Ключевые возможности v3.0
+## Ключевые возможности
 1. **Новое DPI-ядро `winws2.exe` (Flowseal/zapret-discord-youtube 2.0.0 + Lua)**:
    - Встроенные `winws2.exe` v1.0.7, Lua-движок (`wssize-compensate.lua`, `wssize-retry.lua`, `zapret-antidpi.lua`, `quic-upgrade.lua`), `WinDivert64.sys`, `cygwin1.dll`, `.bin`-пакеты и **24 актуальные стратегии** (`FAKE TLS AUTO`, `ALT`..`ALT14`, `FAKE TLS AUTO ALT4`, `SIMPLE FAKE`, `EXP`, `Standard`).
    - **Профиль `GooglevideoWS` (`wssize`) с автоподбором режима** (`ws-disorder`, `ws-fake`, `ws-disorder2`, `disabled`) специально против зависаний видеопотока `googlevideo.com`.
@@ -16,7 +16,7 @@
    - Управление пользовательскими доменами (`list-general-user.txt` и `list-exclude-user.txt`) прямо в интерфейсе с сохранением списков при обновлении движка.
 2. **Встроенный User-Mode DPI Proxy (`TlsFragmentProxy`, `127.0.0.1:18080`)**:
    - Работает полностью в пространстве пользователя (HTTP CONNECT + SOCKS5 + `/apex.pac`) без драйверов ядра, безопасен во время работы EA Javelin.
-   - При активном `winws` трафик YouTube/Discord автоматически разгружается напрямую через `DIRECT` в `apex.pac`, а политика браузеров отключает QUIC/Kyber (`QuicAllowed=0`, `PostQuantumKeyAgreementEnabled=0`) для стабильной загрузки видео.
+   - При активном движке без внешнего прокси YouTube и Discord используют DIRECT в PAC. Переключатель QUIC сохраняет имеющиеся настройки Chrome и Edge. Политики DNS и TLS не меняются. Значения от прежних версий без отметки владельца остаются на месте.
    - Использует DNS-over-HTTPS (Cloudflare / Google) и автоматический failover на пул запасных прокси и фрагментацию TLS `ClientHello`.
 3. **Встроенный Telegram WS Proxy (`TelegramWsProxy`, `127.0.0.1:1443`)**:
    - Локальный MTProto-прокси с поддержкой `dd`/`ee`-секретов и `obfuscated2` (`DC203` и классические DC).

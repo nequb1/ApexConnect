@@ -748,20 +748,19 @@ namespace ApexConnect.Services
         public static async Task<DpiProbeScore> ProbeDiscordAndYouTubeDirectAsync(CancellationToken ct)
         {
             var score = new DpiProbeScore { CheckedAtUtc = DateTime.UtcNow };
-            Task<int> tDiscordApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://discord.com/api/v9/experiments", ct);
+            Task<int> tDiscordApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://discord.com/api/v10/gateway", ct);
             Task<int> tDiscordGw = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://gateway.discord.gg/", ct);
             Task<int> tYtWeb = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://www.youtube.com/generate_204", ct);
             Task<int> tYtApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://youtubei.googleapis.com/generate_204", ct);
             Task<int> tYtVideo = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://redirector.googlevideo.com/generate_204", ct);
-            Task<int> tYtExt = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://rr1---sn-4g5ednsd.googlevideo.com/generate_204", ct);
             Task<bool> tYtMedia = ProbeBodyDownloadAsync(DirectProbeHttp, "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", 10000, ct);
 
-            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtExt, tYtMedia).ConfigureAwait(false);
+            await Task.WhenAll(tDiscordApi, tDiscordGw, tYtWeb, tYtApi, tYtVideo, tYtMedia).ConfigureAwait(false);
             score.DiscordApiOk = tDiscordApi.Result >= 0;
             score.DiscordGatewayOk = tDiscordGw.Result >= 0;
             score.YtWebOk = tYtWeb.Result >= 0;
             score.YtApiOk = tYtApi.Result >= 0;
-            score.YtVideoOk = tYtVideo.Result >= 0 && tYtExt.Result >= 0;
+            score.YtVideoOk = tYtVideo.Result >= 0;
             score.YtMediaOk = tYtMedia.Result;
             score.YouTubeOk = score.YtWebOk && score.YtApiOk && score.YtVideoOk && score.YtMediaOk;
 
@@ -791,15 +790,13 @@ namespace ApexConnect.Services
                 AllowAutoRedirect = true,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
             };
-            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12), MaxResponseContentBufferSize = 8 * 1024 * 1024 };
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)");
             return client;
         }
 
         /// <summary>
-        /// Real YouTube playback test: asks the player API for a videoplayback URL, checks that the EXTERNAL fallback
-        /// googlevideo.com node (mn[1], outside local ISP cache) responds (required for Chrome 145+ MLKEM768),
-        /// and downloads a 3 MB range. Returns throughput in KB/s, or -1 when the external node or stream fails.
+        /// Measures a short direct media download in KiB/s. A failed measurement returns -1.
         /// </summary>
         public static async Task<int> MeasureGooglevideoThroughputAsync(CancellationToken ct)
         {
@@ -823,59 +820,10 @@ namespace ApexConnect.Services
                     return -1;
                 string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
 
-                // 1. Verify the EXTERNAL fallback GGC node (mn[1]) is reachable through TSPU (local ISP GGC mn[0] masks broken strategies!)
-                string extUrl = null;
-                Match mnMatch = Regex.Match(rawUrl, "mn=([^&]+)");
-                if (mnMatch.Success)
-                {
-                    string[] mnParts = Uri.UnescapeDataString(mnMatch.Groups[1].Value).Split(',');
-                    if (mnParts.Length >= 2 && !string.Equals(mnParts[0], mnParts[1], StringComparison.OrdinalIgnoreCase))
-                    {
-                        string primaryHost = new Uri(rawUrl).Host;
-                        string extHost = primaryHost.Replace(mnParts[0], mnParts[1]);
-                        if (!string.Equals(extHost, primaryHost, StringComparison.OrdinalIgnoreCase))
-                        {
-                            extUrl = rawUrl.Replace(primaryHost, extHost);
-                            // Require 2 successful probes to extHost (attempt #0 warms up ipcache via wssize_first_retry)
-                            // so flaky ~15% strategies cannot pass by luck and break 4K playback.
-                            int extSuccesses = 0;
-                            for (int a = 0; a < 4 && extSuccesses < 2 && !ct.IsCancellationRequested; a++)
-                            {
-                                try
-                                {
-                                    using (var extReq = new HttpRequestMessage(HttpMethod.Get, "https://" + extHost + "/generate_204"))
-                                    {
-                                        extReq.Headers.ConnectionClose = true;
-                                        using (var extResp = await DirectProbeHttp.SendAsync(extReq, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
-                                        {
-                                            int code = (int)extResp.StatusCode;
-                                            if (code >= 200 && code < 500)
-                                                extSuccesses++;
-                                        }
-                                    }
-                                }
-                                catch
-                                {
-                                    if (ct.IsCancellationRequested)
-                                        return -1;
-                                }
-                                if (extSuccesses < 2 && a < 3)
-                                {
-                                    try { await Task.Delay(120, ct).ConfigureAwait(false); } catch { return -1; }
-                                }
-                            }
-                            if (extSuccesses < 2)
-                                return -1;
-                        }
-                    }
-                }
-
-                string url = rawUrl + "&range=0-3145727";
-                string fallbackUrl = !string.IsNullOrEmpty(extUrl) ? (extUrl + "&range=0-3145727") : null;
-
+                // Measure the media URL actually returned by the player.
+                string targetUrl = rawUrl + "&range=0-3145727";
                 for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
                 {
-                    string targetUrl = (attempt == 2 && !string.IsNullOrEmpty(fallbackUrl)) ? fallbackUrl : url;
                     try
                     {
                         var sw = Stopwatch.StartNew();
@@ -924,7 +872,7 @@ namespace ApexConnect.Services
                         using (var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
                         {
                             int code = (int)resp.StatusCode;
-                            if (code >= 200 && code < 400)
+                            if (code >= 200 && code < 300)
                             {
                                 byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                                 if (data != null && data.Length >= minBytes)
@@ -946,6 +894,12 @@ namespace ApexConnect.Services
             return false;
         }
 
+        private static bool IsExpectedProbeResponse(string url, int code)
+        {
+            if (url.EndsWith("/generate_204", StringComparison.Ordinal)) return code == 204;
+            return (code >= 200 && code < 300) || (url == "https://gateway.discord.gg/" && code == 426);
+        }
+
         private static async Task<int> ProbeSingleUrlTimedAsync(HttpClient http, string url, CancellationToken ct)
         {
             for (int attempt = 0; attempt < 2; attempt++)
@@ -961,7 +915,7 @@ namespace ApexConnect.Services
                         {
                             sw.Stop();
                             int code = (int)resp.StatusCode;
-                            if (code >= 200 && code < 500)
+                            if (IsExpectedProbeResponse(url, code))
                                 return (int)sw.ElapsedMilliseconds;
                         }
                     }

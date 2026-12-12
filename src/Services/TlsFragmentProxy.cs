@@ -586,11 +586,10 @@ namespace ApexConnect.Services
 
         private static bool IsOurPacUrl(string url)
         {
-            if (string.IsNullOrWhiteSpace(url))
-                return false;
-            return (url.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
-                    url.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase)) &&
-                   url.IndexOf("/apex.pac", StringComparison.OrdinalIgnoreCase) >= 0;
+            Uri pac;
+            return Uri.TryCreate(url, UriKind.Absolute, out pac) && pac.Scheme == "http" &&
+                   (pac.Host == "127.0.0.1" || pac.Host == "localhost") &&
+                   pac.UserInfo.Length == 0 && pac.PathAndQuery == "/apex.pac" && pac.Fragment.Length == 0;
         }
 
         private static void CleanupOrphanedOurPac()
@@ -623,6 +622,8 @@ namespace ApexConnect.Services
 
                     if (enable)
                     {
+                        if (_pacApplied && !IsOurPacUrl(key.GetValue("AutoConfigURL") as string))
+                            return;
                         if (!_pacApplied)
                         {
                             string existing = key.GetValue("AutoConfigURL") as string;
@@ -645,6 +646,11 @@ namespace ApexConnect.Services
                     }
                     else
                     {
+                        if (!_pacApplied || !IsOurPacUrl(key.GetValue("AutoConfigURL") as string))
+                        {
+                            _pacApplied = false;
+                            return;
+                        }
                         if (_hasPrevAutoConfig && !string.IsNullOrEmpty(_prevAutoConfigUrl))
                             key.SetValue("AutoConfigURL", _prevAutoConfigUrl, RegistryValueKind.String);
                         else

@@ -22,9 +22,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("4.0.0.0")]
-[assembly: AssemblyFileVersion("4.0.0.0")]
-[assembly: AssemblyInformationalVersion("4.0.0")]
+[assembly: AssemblyVersion("4.0.1.0")]
+[assembly: AssemblyFileVersion("4.0.1.0")]
+[assembly: AssemblyInformationalVersion("4.0.1")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +194,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "4.0.0";
+        private const string AppVersion = "4.0.1";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -1724,9 +1724,10 @@ namespace ApexConnectInstaller
                     if (key != null)
                     {
                         string pac = key.GetValue("AutoConfigURL") as string;
-                        if (!string.IsNullOrEmpty(pac) &&
-                            pac.IndexOf("127.0.0.1:", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                            pac.IndexOf("/apex.pac", StringComparison.OrdinalIgnoreCase) >= 0)
+                        Uri uri;
+                        if (Uri.TryCreate(pac, UriKind.Absolute, out uri) && uri.Scheme == "http" &&
+                            uri.Host == "127.0.0.1" && uri.UserInfo.Length == 0 &&
+                            uri.PathAndQuery == "/apex.pac" && uri.Fragment.Length == 0)
                         {
                             key.DeleteValue("AutoConfigURL", false);
                         }
@@ -1749,10 +1750,12 @@ namespace ApexConnectInstaller
                         {
                             if (key != null)
                             {
-                                key.DeleteValue("QuicAllowed", false);
-                                key.DeleteValue("PostQuantumKeyAgreementEnabled", false);
-                                key.DeleteValue("DnsOverHttpsMode", false);
-                                key.DeleteValue("DnsOverHttpsTemplates", false);
+                                if (object.Equals(key.GetValue("ApexConnectOwnsQuic"), 1))
+                                {
+                                    if (object.Equals(key.GetValue("QuicAllowed"), 0))
+                                        key.DeleteValue("QuicAllowed", false);
+                                    key.DeleteValue("ApexConnectOwnsQuic", false);
+                                }
                             }
                         }
                     }

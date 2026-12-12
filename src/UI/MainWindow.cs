@@ -1284,14 +1284,14 @@ namespace ApexConnect.UI
             var ytWsLbl = new TextBlock
             {
                 Text = "YouTube WS (видео):",
-                ToolTip = "Режим обхода googlevideo.com (фикс зависаний и буферизации 1080p/4K60)",
+                ToolTip = "Режим подключения к видеосерверам YouTube",
                 FontSize = 12.5,
                 Foreground = Theme.TextPrimary,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0)
             };
             _cmbYoutubeWsMode = new ComboBox { Height = 32, Margin = new Thickness(0, 0, 8, 0) };
-            _cmbYoutubeWsMode.Items.Add("ws-4k (Рекомендуемый — 4K60, стабильный)");
+            _cmbYoutubeWsMode.Items.Add("ws-4k");
             _cmbYoutubeWsMode.Items.Add("ws-fast (4K60 — 16 МБ окно, мягкий ТСПУ)");
             _cmbYoutubeWsMode.Items.Add("ws-fake (5 фейков + wssize)");
             _cmbYoutubeWsMode.Items.Add("ws-disorder (мультисплит + wssize)");
@@ -1323,13 +1323,13 @@ namespace ApexConnect.UI
             ytWsRow.Children.Add(_btnAutoFindWs);
             dpiStack.Children.Add(ytWsRow);
 
-            _chkAutoSwitchDpi = Theme.CreateCheckBox("Автоматически проверять и подбирать DPI и YouTube WS при запуске и сбоях", _config.AutoSwitchDpiPreset);
+            _chkAutoSwitchDpi = Theme.CreateCheckBox("Проверять связь при запуске и подбирать профиль при сбоях", _config.AutoSwitchDpiPreset);
             _chkAutoSwitchDpi.Click += (s, e) => { _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
             _chkAutoPauseDpi = Theme.CreateCheckBox("Автопауза DPI-движка (выгрузка WinDivert) при запуске Apex Legends", _config.AutoPauseZapretForApex);
             _chkAutoPauseDpi.Click += (s, e) => { _config.AutoPauseZapretForApex = _chkAutoPauseDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
             _chkAutoResumeDpi = Theme.CreateCheckBox("Автовключение DPI-движка обратно после выхода из Apex Legends", _config.AutoResumeZapretAfterApex);
             _chkAutoResumeDpi.Click += (s, e) => { _config.AutoResumeZapretAfterApex = _chkAutoResumeDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
-            _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) и Kyber TLS в Chrome/Edge — убирает крутилку YouTube", _config.DisableBrowserQuic);
+            _chkDisableQuic = Theme.CreateCheckBox("Отключить QUIC (HTTP/3) в Chrome и Edge, если политика не задана", _config.DisableBrowserQuic);
             _chkDisableQuic.Click += (s, e) =>
             {
                 bool on = _chkDisableQuic.IsChecked == true;
@@ -1341,9 +1341,7 @@ namespace ApexConnect.UI
                     return;
                 }
                 NetworkFixerService.ApplyBrowserQuicPolicy(on);
-                LoggerService.Info(on
-                    ? "QUIC (HTTP/3) и Kyber TLS отключены для Chrome/Edge (перезапустите браузер для применения)."
-                    : "QUIC (HTTP/3) и Kyber TLS возвращены к стандартным настройкам браузера.");
+                LoggerService.Info("Для применения изменений QUIC перезапустите браузер. Внешние политики имеют приоритет.");
             };
             dpiStack.Children.Add(_chkAutoSwitchDpi);
             dpiStack.Children.Add(_chkAutoPauseDpi);
@@ -3157,6 +3155,13 @@ namespace ApexConnect.UI
             }
         }
 
+        private bool EnabledServicesRespond(DpiProbeScore score)
+        {
+            // Do not restart the entire engine on a single inconclusive endpoint.
+            return (!_config.EnableDiscord || score.DiscordApiOk || score.DiscordGatewayOk) &&
+                   (!_config.EnableYouTube || score.YtWebOk || score.YtApiOk || score.YtVideoOk);
+        }
+
         private async Task RunStartupDpiVerifyAndAutoSwitchAsync()
         {
             CancellationToken ct = _shutdownCts.Token;
@@ -3174,14 +3179,14 @@ namespace ApexConnect.UI
             try
             {
                 DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
-                if (!sc.AllDiscordOk || !sc.YouTubeOk)
+                if (!EnabledServicesRespond(sc))
                 {
                     await Task.Delay(600, ct).ConfigureAwait(false);
                     if (_forceRealExit || ct.IsCancellationRequested || _isSearchingPreset || !EmbeddedZapretEngine.IsRunning())
                         return;
                     sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(ct).ConfigureAwait(false);
                 }
-                if (!ct.IsCancellationRequested && !_forceRealExit && (!sc.AllDiscordOk || !sc.YouTubeOk))
+                if (!ct.IsCancellationRequested && !_forceRealExit && !EnabledServicesRespond(sc))
                 {
                     LoggerService.Warn(string.Format(
                         "Автопроверка при старте: текущий обход Zapret не открыл все сервисы ({0}/3) — запускаю автоподбор стратегии...", sc.Score));
@@ -3194,7 +3199,7 @@ namespace ApexConnect.UI
                     sc = EmbeddedZapretEngine.LastProbeScore ?? sc;
                 }
 
-                // Phase 2: Verify real YouTube googlevideo.com stream throughput & external GGC node; auto-select best WS mode if failed or slow (<4 MB/s)
+                if (!_config.EnableYouTube) return;
                 if (_forceRealExit || ct.IsCancellationRequested || _isSearchingPreset ||
                     (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()) ||
                     !EmbeddedZapretEngine.IsRunning())
@@ -3213,18 +3218,13 @@ namespace ApexConnect.UI
                 if (!ct.IsCancellationRequested && !_forceRealExit && kbps < minHealthyVideoKbps)
                 {
                     LoggerService.Warn(kbps > 0
-                        ? string.Format("Автопроверка при старте: низкая скорость видеопотока YouTube ({0:0.0} МБ/с) — запускаю автоподбор лучшего YouTube WS...", kbps / 1024.0)
-                        : "Автопроверка при старте: видеопоток googlevideo.com не отвечает — запускаю автоподбор YouTube WS...");
-                    if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
-                        return;
-                    Task wsTask = await Dispatcher.InvokeAsync(() => RunAutoSearchYoutubeWsAsync());
-                    if (wsTask != null)
-                        await wsTask.ConfigureAwait(false);
+                        ? string.Format("YouTube: {0:0.0} МиБ/с. Режим сохранён. Подбор WS доступен вручную.", kbps / 1024.0)
+                        : "Скорость YouTube измерить не удалось. Режим сохранён.");
                 }
                 else if (!ct.IsCancellationRequested && !_forceRealExit && kbps >= minHealthyVideoKbps)
                 {
                     LoggerService.Success(string.Format(
-                        "Автопроверка при старте: '{0}' + YouTube WS '{1}' работают отлично (YT {2} мс, видеопоток {3:0.0} МБ/с, DS {4} мс).",
+                        "Прямой замер '{0}' / '{1}' (YT {2} мс, видеопоток {3:0.0} МиБ/с, DS {4} мс).",
                         EmbeddedZapretEngine.ActivePresetName,
                         EmbeddedZapretEngine.YoutubeWsMode,
                         sc != null && sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs.ToString() : "—",
@@ -3291,7 +3291,6 @@ namespace ApexConnect.UI
                 int bestYtMs = int.MaxValue;
                 int bestKbps = -1;
                 bool anyFull = false;
-                int bestScoreVal = -1;
 
                 foreach (string mode in EmbeddedZapretEngine.YoutubeWsModes)
                 {
@@ -3323,7 +3322,7 @@ namespace ApexConnect.UI
                         sc.Score));
 
                     int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
-                    bool full = sc.AllOk && kbps > 0;
+                    bool full = sc.YtWebOk && (!_config.EnableDiscord || sc.AllDiscordOk) && kbps > 0;
                     bool isDisabled = string.Equals(mode, "disabled", StringComparison.OrdinalIgnoreCase);
                     bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (full)
@@ -3339,23 +3338,21 @@ namespace ApexConnect.UI
                             bestMode = mode;
                             bestKbps = kbps;
                             bestYtMs = ytMs;
-                            bestScoreVal = sc.Score;
                         }
-                    }
-                    else if (!anyFull && (sc.Score > bestScoreVal || (sc.Score == bestScoreVal && kbps > bestKbps)))
-                    {
-                        bestMode = mode;
-                        bestKbps = kbps;
-                        bestYtMs = ytMs;
-                        bestScoreVal = sc.Score;
                     }
                 }
 
                 if (_shutdownCts.IsCancellationRequested || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()))
                     return;
 
-                _config.YoutubeWsMode = bestMode;
                 EmbeddedZapretEngine.SetYoutubeWsMode(bestMode);
+                await Task.Run(() => EmbeddedZapretEngine.Start(preset));
+                if (!anyFull)
+                {
+                    LoggerService.Warn("Автоподбор WS: нет успешного замера. Восстановлен прежний режим.");
+                    return;
+                }
+                _config.YoutubeWsMode = bestMode;
                 LauncherService.SaveConfig(_config);
                 if (_cmbYoutubeWsMode != null)
                 {
@@ -3367,12 +3364,6 @@ namespace ApexConnect.UI
                     finally { _isUpdatingWsCombo = false; }
                 }
 
-                await Task.Run(async () =>
-                {
-                    EmbeddedZapretEngine.Start(preset);
-                    await Task.Delay(1000, _shutdownCts.Token).ConfigureAwait(false);
-                    await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
-                });
                 LoggerService.Success(string.Format("Автоподбор YouTube WS завершён: выбран '{0}' ({1} мс, видеопоток {2}).",
                     bestMode, bestYtMs < int.MaxValue ? bestYtMs.ToString() : "—",
                     bestKbps > 0 ? (bestKbps / 1024.0).ToString("0.0") + " МБ/с" : "—"));
@@ -3449,6 +3440,10 @@ namespace ApexConnect.UI
                         LoggerService.Success(string.Format(
                             "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
                             res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k", res.BestScore != null ? res.BestScore.Score : 0));
+                    }
+                    else if (res.BestScore == null || res.BestScore.Score == 0)
+                    {
+                        LoggerService.Warn("Автоподбор: 0/3. Сохранена прежняя стратегия.");
                     }
                     else
                     {
@@ -3881,7 +3876,7 @@ namespace ApexConnect.UI
                         try
                         {
                             DpiProbeScore sc = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
-                            if (sc.AllDiscordOk && sc.YouTubeOk)
+                            if (EnabledServicesRespond(sc))
                             {
                                 _consecutiveDpiFails = 0;
                             }

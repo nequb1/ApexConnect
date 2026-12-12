@@ -1074,9 +1074,6 @@ namespace ApexConnect.Services
                 if (!forceRefresh && _verifiedCfDomains.Count > 0 && (DateTime.UtcNow - _verifiedCfTime).TotalMinutes < 10)
                     return;
 
-                if (forceRefresh)
-                    DohResolver.ClearCache();
-
                 var cfDomains = await GetCfProxyDomainsAsync(ct).ConfigureAwait(false);
                 if (cfDomains.Count == 0)
                     return;
@@ -1118,6 +1115,7 @@ namespace ApexConnect.Services
                     probeTasks.Add(ProbeSingleCfDomainAsync(dom, topEdgeIps, ct));
 
                 CfDomainStatus[] results = await Task.WhenAll(probeTasks).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 var working = new List<CfDomainStatus>();
                 foreach (CfDomainStatus r in results)
                 {
@@ -1130,15 +1128,8 @@ namespace ApexConnect.Services
                 {
                     _verifiedCfDomains = working;
                     _verifiedCfTime = DateTime.UtcNow;
-                    if (forceRefresh)
-                        _lastWorkingRoutePerDc.Clear();
                 }
-                else if (forceRefresh)
-                {
-                    _verifiedCfDomains = new List<CfDomainStatus>();
-                    _verifiedCfTime = DateTime.UtcNow;
-                    _lastWorkingRoutePerDc.Clear();
-                }
+                // A failed background refresh must not erase previously working connections.
 
                 if (working.Count > 0)
                 {
