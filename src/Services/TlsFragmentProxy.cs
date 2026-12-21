@@ -227,40 +227,45 @@ namespace ApexConnect.Services
             _cts = new CancellationTokenSource();
 
             int port = _config.ProxyPort > 1024 && _config.ProxyPort < 65535 ? _config.ProxyPort : 18080;
+            TcpListener listener = null;
             // Retry the configured port briefly on rapid restarts so PAC URL stays stable on port 18080
-            for (int retry = 0; retry < 3 && _listener == null; retry++)
+            for (int retry = 0; retry < 3 && listener == null; retry++)
             {
                 try
                 {
-                    _listener = new TcpListener(IPAddress.Loopback, port);
-                    _listener.Start();
+                    listener = new TcpListener(IPAddress.Loopback, port);
+                    listener.Start();
                     ListenPort = port;
                     break;
                 }
                 catch
                 {
-                    _listener = null;
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    listener = null;
                     if (retry < 2) Thread.Sleep(150);
                 }
             }
-            for (int attempt = 1; attempt < 10 && _listener == null; attempt++)
+            for (int attempt = 1; attempt < 10 && listener == null; attempt++)
             {
                 try
                 {
-                    _listener = new TcpListener(IPAddress.Loopback, port + attempt);
-                    _listener.Start();
+                    listener = new TcpListener(IPAddress.Loopback, port + attempt);
+                    listener.Start();
                     ListenPort = port + attempt;
                     break;
                 }
                 catch
                 {
-                    _listener = null;
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    listener = null;
                 }
             }
 
-            if (_listener == null)
+            if (listener == null)
                 throw new InvalidOperationException("Не удалось открыть локальный порт прокси.");
 
+            _listener = listener;
+            CancellationToken runToken = _cts.Token;
             IsRunning = true;
             _lastActiveRoute = _config.UseUpstreamProxy ? "Внешний прокси (приоритет)" : "Авто (DPI + Failover)";
             LoggerService.Success(string.Format("User-Mode прокси (HTTP+SOCKS5+PAC) запущен на 127.0.0.1:{0} (без WinDivert).", ListenPort));
@@ -270,8 +275,8 @@ namespace ApexConnect.Services
             else
                 CleanupOrphanedOurPac();
 
-            Task.Run(() => AcceptLoopAsync(_cts.Token));
-            Task.Run(() => PeriodicAlternativesRefreshLoopAsync(_cts.Token));
+            Task.Run(() => AcceptLoopAsync(listener, runToken));
+            Task.Run(() => PeriodicAlternativesRefreshLoopAsync(runToken));
         }
 
         private async Task PeriodicAlternativesRefreshLoopAsync(CancellationToken ct)
@@ -540,7 +545,8 @@ namespace ApexConnect.Services
 
             var cts = Interlocked.Exchange(ref _cts, null);
             try { if (cts != null) cts.Cancel(); } catch { }
-            try { if (_listener != null) _listener.Stop(); } catch { }
+            var listener = Interlocked.Exchange(ref _listener, null);
+            try { if (listener != null) listener.Stop(); } catch { }
             // Do not dispose cts synchronously while detached connection tasks may still call CreateLinkedTokenSource(ct)
 
             if (_pacApplied)
@@ -669,22 +675,32 @@ namespace ApexConnect.Services
             }
         }
 
-        private async Task AcceptLoopAsync(CancellationToken ct)
+        private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
+                bool backoff = false;
                 try
                 {
-                    TcpClient client = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    TcpClient client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
                     var unused = Task.Run(() => HandleClientAsync(client, ct));
                 }
                 catch (ObjectDisposedException)
                 {
                     break;
                 }
+                catch (InvalidOperationException)
+                {
+                    break;
+                }
                 catch
                 {
                     if (ct.IsCancellationRequested) break;
+                    backoff = true;
+                }
+                if (backoff)
+                {
+                    try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
                 }
             }
         }
@@ -801,6 +817,20 @@ namespace ApexConnect.Services
                             int initRead = await clientStream.ReadAsync(initBuf, 0, initBuf.Length, hCt).ConfigureAwait(false);
                             if (initRead <= 0)
                                 return;
+
+                            // Ensure full TLS ClientHello record (e.g. large PQ/ML-KEM >1400B split across TCP segments) is buffered before probing
+                            if (initRead >= 5 && initBuf[0] == 0x16 && initBuf[1] == 0x03)
+                            {
+                                int recLen = (initBuf[3] << 8) | initBuf[4];
+                                int expected = Math.Min(5 + recLen, initBuf.Length);
+                                while (initRead < expected)
+                                {
+                                    int more = await clientStream.ReadAsync(initBuf, initRead, expected - initRead, hCt).ConfigureAwait(false);
+                                    if (more <= 0) break;
+                                    initRead += more;
+                                }
+                            }
+
                             prep.PreReadInitial = new byte[initRead];
                             Buffer.BlockCopy(initBuf, 0, prep.PreReadInitial, 0, initRead);
                         }
@@ -936,6 +966,8 @@ namespace ApexConnect.Services
                 string line = headerLines[i];
                 if (line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 if (line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
@@ -959,8 +991,9 @@ namespace ApexConnect.Services
 
             byte[] hdrBytes = Encoding.ASCII.GetBytes(sb.ToString());
             byte[] reqBytes = hdrBytes;
-            bool hasUnreadBody = isChunked || contentLen > 65536;
-            if (!isChunked && contentLen > 0 && contentLen <= 65536)
+            bool isNonIdempotent = method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE";
+            bool hasUnreadBody = isChunked || contentLen > 65536 || isNonIdempotent;
+            if (!isChunked && !isNonIdempotent && contentLen > 0 && contentLen <= 65536)
             {
                 byte[] bodyBytes = new byte[contentLen];
                 using (var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -1015,31 +1048,54 @@ namespace ApexConnect.Services
             TcpClient workingRemote = null;
             int workingRespBytes = 0;
 
-            // For plain HTTP uploads (>64KB or chunked), connect directly and start bidirectional pumping immediately so body isn't deadlocked
+            // For plain HTTP uploads (>64KB, chunked, or non-idempotent POST/PUT/PATCH/DELETE), connect once and start bidirectional pumping immediately
             if (hasUnreadRequestBody && !isTls)
             {
-                foreach (IPAddress ip in candidateIps)
+                if (_config.UseUpstreamProxy && proxyPool.Count > 0)
                 {
-                    if (ct.IsCancellationRequested) break;
-                    var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
-                    try
+                    foreach (UpstreamProxyEntry entry in proxyPool)
                     {
-                        using (var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        if (ct.IsCancellationRequested) break;
+                        TcpClient tcp = null;
+                        try
                         {
-                            connCts.CancelAfter(2500);
-                            await ConnectWithCancelAsync(tcp, ip, port, connCts.Token).ConfigureAwait(false);
-                        }
-                        if (tcp.Connected)
-                        {
+                            tcp = await ConnectViaUpstreamEntryAsync(entry, host, port, ct).ConfigureAwait(false);
                             NetworkStream ns = tcp.GetStream();
                             await ns.WriteAsync(firstBuf, 0, firstRead, ct).ConfigureAwait(false);
                             await ns.FlushAsync(ct).ConfigureAwait(false);
                             workingRemote = tcp;
+                            _lastActiveRoute = "Резерв: " + entry.DisplayName;
                             break;
                         }
+                        catch { }
+                        try { if (tcp != null) tcp.Close(); } catch { }
                     }
-                    catch { }
-                    try { tcp.Close(); } catch { }
+                }
+                else
+                {
+                    foreach (IPAddress ip in candidateIps)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true };
+                        try
+                        {
+                            using (var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                            {
+                                connCts.CancelAfter(2500);
+                                await ConnectWithCancelAsync(tcp, ip, port, connCts.Token).ConfigureAwait(false);
+                            }
+                            if (tcp.Connected)
+                            {
+                                NetworkStream ns = tcp.GetStream();
+                                await ns.WriteAsync(firstBuf, 0, firstRead, ct).ConfigureAwait(false);
+                                await ns.FlushAsync(ct).ConfigureAwait(false);
+                                workingRemote = tcp;
+                                break;
+                            }
+                        }
+                        catch { }
+                        try { tcp.Close(); } catch { }
+                    }
                 }
             }
 
@@ -1175,22 +1231,26 @@ namespace ApexConnect.Services
                         {
                             workingRemote = attempt.Client;
                             workingRespBytes = attempt.ReadBytes;
-                            if (strat != DpiStrategy.Direct)
+                            bool isTlsAlert = isTls && workingRespBytes >= 2 && respBuf[0] == 0x15;
+                            if (!isTlsAlert)
                             {
-                                Interlocked.Increment(ref _fragmentedHandshakes);
-                                _preferredStrategy = strat;
-                                Volatile.Write(ref _hasPreferredStrategy, 1);
-                            }
+                                if (strat != DpiStrategy.Direct)
+                                {
+                                    Interlocked.Increment(ref _fragmentedHandshakes);
+                                    _preferredStrategy = strat;
+                                    Volatile.Write(ref _hasPreferredStrategy, 1);
+                                }
 
-                            _lastActiveRoute = string.Format("{0} ({1})", strat, ip);
-                            _stickyRoutes[stickyKey] = new StickyRoute
-                            {
-                                UseUpstream = false,
-                                Strategy = strat,
-                                Ip = ip,
-                                CachedAt = DateTime.UtcNow
-                            };
-                            PruneExpiredCachesIfNeeded();
+                                _lastActiveRoute = string.Format("{0} ({1})", strat, ip);
+                                _stickyRoutes[stickyKey] = new StickyRoute
+                                {
+                                    UseUpstream = false,
+                                    Strategy = strat,
+                                    Ip = ip,
+                                    CachedAt = DateTime.UtcNow
+                                };
+                                PruneExpiredCachesIfNeeded();
+                            }
                             break;
                         }
                     }
@@ -1239,28 +1299,32 @@ namespace ApexConnect.Services
         private void PruneExpiredCachesIfNeeded()
         {
             DateTime now = DateTime.UtcNow;
-            if (_stickyRoutes.Count > 256)
+            int stickyRemaining = _stickyRoutes.Count;
+            if (stickyRemaining > 256)
             {
                 DateTime cutoff = now.AddMinutes(-10);
                 foreach (var kv in _stickyRoutes)
                 {
-                    if (kv.Value.CachedAt <= cutoff || _stickyRoutes.Count > 512)
+                    if (kv.Value.CachedAt <= cutoff || stickyRemaining > 512)
                     {
                         StickyRoute removed;
-                        _stickyRoutes.TryRemove(kv.Key, out removed);
+                        if (_stickyRoutes.TryRemove(kv.Key, out removed))
+                            stickyRemaining--;
                     }
                 }
             }
 
-            if (_unreachableIps.Count > 256)
+            int unreachRemaining = _unreachableIps.Count;
+            if (unreachRemaining > 256)
             {
                 DateTime cutoff = now.AddSeconds(-60);
                 foreach (var kv in _unreachableIps)
                 {
-                    if (kv.Value <= cutoff || _unreachableIps.Count > 512)
+                    if (kv.Value <= cutoff || unreachRemaining > 512)
                     {
                         DateTime removed;
-                        _unreachableIps.TryRemove(kv.Key, out removed);
+                        if (_unreachableIps.TryRemove(kv.Key, out removed))
+                            unreachRemaining--;
                     }
                 }
             }

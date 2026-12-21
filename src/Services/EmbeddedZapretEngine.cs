@@ -58,7 +58,7 @@ namespace ApexConnect.Services
         public const string HybridPrefix = "HYBRID: ";
         private const string HybridSeparator = " || ";
         private const string ResourceName = "zapret_bundle.zip";
-        private const string BundleVersion = "v2.0.0-apexconnect-7";
+        private const string BundleVersion = "v2.0.0-apexconnect-8";
 
         // 'ws-4k' first: strict-TSPU-proven scale=1 + wssize_compensate + fake_default_tls + 4-point multidisorder (100% external GGC, 100+ Mbps).
         // 'ws-fast': native 16MB Windows TCP scale (no scale=1) for lenient ISPs.
@@ -184,10 +184,12 @@ namespace ApexConnect.Services
         public static string EnsureExtracted()
         {
             string winwsExe = Path.Combine(EngineRoot, "bin", "winws2.exe");
-            string luaFile = Path.Combine(EngineRoot, "lua", "wssize-compensate.lua");
+            string luaCompFile = Path.Combine(EngineRoot, "lua", "wssize-compensate.lua");
+            string luaBlobsFile = Path.Combine(EngineRoot, "lua", "blobs.lua");
             string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
             bool needsExtract = !File.Exists(winwsExe) ||
-                                !File.Exists(luaFile) ||
+                                !File.Exists(luaCompFile) ||
+                                !File.Exists(luaBlobsFile) ||
                                 !File.Exists(presetsPath) ||
                                 !File.Exists(VersionMarker) ||
                                 File.ReadAllText(VersionMarker).Trim() != BundleVersion;
@@ -346,16 +348,9 @@ namespace ApexConnect.Services
                 };
                 AppendMissingExactLines(googleList, gReq);
 
-                // Tune wssize-retry.lua budget for parallel 2K/4K60 Chrome streams (prevent mid-video RST exhaustion)
-                string wsRetryLua = Path.Combine(engineRoot, "lua", "wssize-retry.lua");
-                if (File.Exists(wsRetryLua))
-                {
-                    string luaSrc = File.ReadAllText(wsRetryLua, Encoding.UTF8);
-                    const string oldBudget = "local reset_limit, reset_period, destination_limit = 8, 10, 256";
-                    const string newBudget = "local reset_limit, reset_period, destination_limit = 24, 10, 512";
-                    if (luaSrc.IndexOf(oldBudget, StringComparison.Ordinal) >= 0)
-                        File.WriteAllText(wsRetryLua, luaSrc.Replace(oldBudget, newBudget), new UTF8Encoding(false));
-                }
+                // Exclude RFC 2544 / Fake-IP TUN range (198.18.0.0/15) in ipset-exclude.txt as defense-in-depth alongside --wf-raw-filter
+                string ipsetExcl = Path.Combine(engineRoot, "lists", "ipset-exclude.txt");
+                AppendMissingExactLines(ipsetExcl, new[] { "198.18.0.0/15" });
             }
             catch { }
         }
@@ -419,7 +414,7 @@ namespace ApexConnect.Services
                    NetworkFixerService.IsProcessRunning("winws");
         }
 
-        private static string ResolveTemplatePlaceholders(string template, string bin, string lists)
+        private static string ResolveTemplatePlaceholders(string template, string bin, string lists, string wsModeOverride = null)
         {
             if (string.IsNullOrEmpty(template))
                 return template;
@@ -427,35 +422,57 @@ namespace ApexConnect.Services
             string lua = Path.Combine(root, "lua") + "\\";
             string ytOpts = "";
             string ytProfile = "";
-            string mode = _youtubeWsMode ?? DefaultYoutubeWsMode;
+            string mode = wsModeOverride ?? _youtubeWsMode ?? DefaultYoutubeWsMode;
 
+            // All active WS modes omit wssize_first_retry (Windows winws2 v1.0.7 rawsend() forces Outbound=1, causing dropped ClientHello / 0:00 stalls)
+            // and pair --wf-tcp-in=443 with matched wssize_compensate:scale=N + wssize:wsize=1:scale=N.
             if (string.Equals(mode, "ws-disorder", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=4 --in-range=x --lua-desync=wssize:wsize=1:scale=4 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-fake", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\" --blob=gz:0x00000000", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --blob=gz:0x00000000", lua);
+                ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=4 --in-range=x --lua-desync=wssize:wsize=1:scale=4 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-4k", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
+                // scale=5 advertises 1*32=32B during handshake (<< 1 MSS) while unlocking up to 2 MiB TCP window after cutoff for 4K60 on high-RTT CDNs.
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=5 --in-range=x --lua-desync=wssize:wsize=1:scale=5 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-fast", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-retry.lua\"", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --in-range=x --lua-desync=wssize:wsize=1 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
+                ytOpts = "--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600";
+                ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=x --lua-desync=wssize:wsize=1 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-disorder2", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --lua-init=@\"{0}wssize-retry.lua\"", lua);
-                ytProfile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
+                // Strictest TSPU fallback: scale=1 (2B handshake window, 128 KiB compensated ceiling)
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=1 --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
 
-            return template
+            // Ensure Youtube profile inherits ipset-exclude (--import=i) if it does not already import i or h
+            string[] resolvedBlocks = template.Split(new[] { " --new " }, StringSplitOptions.None);
+            for (int i = 0; i < resolvedBlocks.Length; i++)
+            {
+                if (HasProfileName(resolvedBlocks[i], "Youtube") &&
+                    resolvedBlocks[i].IndexOf("--import=i", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    resolvedBlocks[i].IndexOf("--import=h", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    resolvedBlocks[i] = Regex.Replace(resolvedBlocks[i], @"--name=""Youtube""", "--name=\"Youtube\" --import=i", RegexOptions.IgnoreCase);
+                }
+            }
+            template = string.Join(" --new ", resolvedBlocks);
+
+            // Exclude RFC 2544 / Fake-IP TUN range (198.18.0.0/15, used by Clash/sing-box/Mihomo TUN adapters) from WinDivert interception
+            // so winws2 never injects fake/disorder/wssize into local user-space TUN TCP stacks while still bypassing physical NIC traffic.
+            const string tunExcludeFilter =
+                "--wf-raw-filter=\"(ipv6 or ((ip.SrcAddr < 198.18.0.0 or ip.SrcAddr > 198.19.255.255) and (ip.DstAddr < 198.18.0.0 or ip.DstAddr > 198.19.255.255)))\" ";
+
+            return tunExcludeFilter + template
                 .Replace("{YT_WS_OPTS}", ytOpts)
                 .Replace("{YT_WS_PROFILE}", ytProfile)
                 .Replace("{LUA}", lua)
@@ -463,7 +480,7 @@ namespace ApexConnect.Services
                 .Replace("{LISTS}", lists);
         }
 
-        public static string BuildPresetArguments(string presetName, string bin, string lists)
+        public static string BuildPresetArguments(string presetName, string bin, string lists, string wsModeOverride = null)
         {
             EnsurePresetsLoaded(false);
 
@@ -476,7 +493,7 @@ namespace ApexConnect.Services
                 {
                     string discordPreset = body.Substring(0, sep).Trim();
                     string youtubePreset = body.Substring(sep + HybridSeparator.Length).Trim();
-                    string hybrid = BuildHybridArguments(discordPreset, youtubePreset, bin, lists);
+                    string hybrid = BuildHybridArguments(discordPreset, youtubePreset, bin, lists, wsModeOverride);
                     if (!string.IsNullOrEmpty(hybrid))
                         return hybrid;
                 }
@@ -484,7 +501,7 @@ namespace ApexConnect.Services
 
             string template = GetPresetTemplate(presetName);
             if (!string.IsNullOrEmpty(template))
-                return ResolveTemplatePlaceholders(template, bin, lists);
+                return ResolveTemplatePlaceholders(template, bin, lists, wsModeOverride);
 
             string fallback =
                 "--wf-tcp-out=80,443,2053,2083,2087,2096,8443,12 --wf-udp-out=443,19294-19344,50000-50100,12 {YT_WS_OPTS} " +
@@ -497,7 +514,7 @@ namespace ApexConnect.Services
                 "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new " +
                 "--name=\"Domain TLS\" --filter-tcp=80,443 --hostlist=\"{LISTS}list-general.txt\" --hostlist=\"{LISTS}list-general-user.txt\" --import=h " +
                 "--payload=tls_client_hello --lua-desync=fake:blob=tls_google:tcp_seq=-10000:tcp_ack=-66000:repeats=6 --lua-desync=multisplit:pos=1";
-            return ResolveTemplatePlaceholders(fallback, bin, lists);
+            return ResolveTemplatePlaceholders(fallback, bin, lists, wsModeOverride);
         }
 
         private static string GetPresetTemplate(string presetName)
@@ -528,7 +545,23 @@ namespace ApexConnect.Services
             }
         }
 
-        private static string BuildHybridArguments(string discordPreset, string youtubePreset, string bin, string lists)
+        private static bool HasProfileName(string block, string profileName)
+        {
+            if (string.IsNullOrEmpty(block)) return false;
+            return block.IndexOf("--name=\"" + profileName + "\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   block.IndexOf("--name=" + profileName + " ", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string ReplaceBlobReferencesInBlock(string block, string oldName, string newName)
+        {
+            if (string.IsNullOrEmpty(block)) return block;
+            block = Regex.Replace(block, @"(?<=blob=)" + Regex.Escape(oldName) + @"(?=[:\s]|$)", newName);
+            block = Regex.Replace(block, @"(?<=pattern=)" + Regex.Escape(oldName) + @"(?=[:\s]|$)", newName);
+            block = Regex.Replace(block, @"(?<=seqovl_pattern=)" + Regex.Escape(oldName) + @"(?=[:\s]|$)", newName);
+            return block;
+        }
+
+        private static string BuildHybridArguments(string discordPreset, string youtubePreset, string bin, string lists, string wsModeOverride = null)
         {
             string discordTemplate = GetPresetTemplate(discordPreset);
             string youtubeTemplate = GetPresetTemplate(youtubePreset);
@@ -536,37 +569,98 @@ namespace ApexConnect.Services
                 return null;
 
             string[] ytBlocks = youtubeTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries);
-            string ytGoogleBlock = null;
-            foreach (string block in ytBlocks)
+            var importedYtBlocks = new List<string>();
+            string ytGooglevideoBlock = null;
+            string ytYoutubeBlock = null;
+            string ytMergedDomainTlsBlock = null;
+
+            foreach (string rawBlock in ytBlocks)
             {
-                if (block.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    ytGoogleBlock = block.Trim();
-                    break;
-                }
+                string block = rawBlock.Trim();
+                if (HasProfileName(block, "Googlevideo"))
+                    ytGooglevideoBlock = block;
+                else if (HasProfileName(block, "Youtube"))
+                    ytYoutubeBlock = block;
+                else if (HasProfileName(block, "Domain TLS") && block.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
+                    ytMergedDomainTlsBlock = block;
             }
-            if (string.IsNullOrEmpty(ytGoogleBlock))
+
+            if (!string.IsNullOrEmpty(ytGooglevideoBlock))
+                importedYtBlocks.Add(ytGooglevideoBlock);
+
+            if (!string.IsNullOrEmpty(ytYoutubeBlock))
+            {
+                importedYtBlocks.Add(ytYoutubeBlock);
+            }
+            else if (!string.IsNullOrEmpty(ytMergedDomainTlsBlock))
+            {
+                // ALT5 merges Google + General into Domain TLS: extract a clean TCP 443 Youtube profile
+                string extracted = Regex.Replace(ytMergedDomainTlsBlock, @"--name=""Domain TLS""", "--name=\"Youtube\"", RegexOptions.IgnoreCase);
+                extracted = Regex.Replace(extracted, @"--filter-tcp=\S+", "--filter-tcp=443", RegexOptions.IgnoreCase);
+                extracted = Regex.Replace(extracted, @"--hostlist=""\{LISTS\}list-general(-user)?\.txt""\s*", "", RegexOptions.IgnoreCase);
+                extracted = Regex.Replace(extracted, @"\s{2,}", " ").Trim();
+                importedYtBlocks.Add(extracted);
+            }
+
+            if (importedYtBlocks.Count == 0)
                 return null;
 
-            var discordBlocks = new List<string>(
-                discordTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries));
+            var discordBlocks = new List<string>();
+            foreach (string rawBlock in discordTemplate.Split(new[] { " --new " }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string block = rawBlock.Trim();
+                // Drop Discord-base Youtube and Googlevideo profiles (replaced by YouTube donor)
+                if (HasProfileName(block, "Youtube") || HasProfileName(block, "Googlevideo"))
+                    continue;
+                // If Discord-base is ALT5 (merged Domain TLS), strip list-google.txt so imported Youtube profile owns it
+                if (HasProfileName(block, "Domain TLS") && block.IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    block = Regex.Replace(block, @"--hostlist=""\{LISTS\}list-google\.txt""\s*", "", RegexOptions.IgnoreCase);
+                    block = Regex.Replace(block, @"\s{2,}", " ").Trim();
+                }
+                discordBlocks.Add(block);
+            }
             if (discordBlocks.Count == 0)
                 return null;
 
-            // Ensure any global --blob=... or --lua-init=... required by youtubePreset exist in discordBlocks[0]
+            // Hoist global --blob=... (aliasing conflicting values like zero4=0x0F vs 0x00000000) and --lua-init=... from ytBlocks[0]
             string ytHead = ytBlocks[0];
             foreach (string token in ytHead.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (token.StartsWith("--blob=", StringComparison.OrdinalIgnoreCase))
                 {
                     int colon = token.IndexOf(':', 7);
-                    string blobKey = colon > 7 ? token.Substring(0, colon + 1) : token;
-                    if (discordBlocks[0].IndexOf(blobKey, StringComparison.OrdinalIgnoreCase) < 0)
+                    if (colon <= 7) continue;
+                    string blobName = token.Substring(7, colon - 7);
+                    string blobKey = "--blob=" + blobName + ":";
+                    int existingIdx = discordBlocks[0].IndexOf(blobKey, StringComparison.OrdinalIgnoreCase);
+                    if (existingIdx < 0)
                     {
                         int luaIdx = discordBlocks[0].IndexOf("--lua-init=", StringComparison.OrdinalIgnoreCase);
                         discordBlocks[0] = luaIdx > 0
                             ? discordBlocks[0].Insert(luaIdx, token + " ")
                             : (discordBlocks[0] + " " + token);
+                    }
+                    else
+                    {
+                        int endIdx = discordBlocks[0].IndexOf(' ', existingIdx);
+                        string existingToken = endIdx > existingIdx
+                            ? discordBlocks[0].Substring(existingIdx, endIdx - existingIdx)
+                            : discordBlocks[0].Substring(existingIdx);
+                        if (!string.Equals(existingToken, token, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string aliasName = "yt_" + blobName;
+                            string aliasToken = "--blob=" + aliasName + token.Substring(colon);
+                            if (discordBlocks[0].IndexOf("--blob=" + aliasName + ":", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                int luaIdx = discordBlocks[0].IndexOf("--lua-init=", StringComparison.OrdinalIgnoreCase);
+                                discordBlocks[0] = luaIdx > 0
+                                    ? discordBlocks[0].Insert(luaIdx, aliasToken + " ")
+                                    : (discordBlocks[0] + " " + aliasToken);
+                            }
+                            for (int b = 0; b < importedYtBlocks.Count; b++)
+                                importedYtBlocks[b] = ReplaceBlobReferencesInBlock(importedYtBlocks[b], blobName, aliasName);
+                        }
                     }
                 }
                 else if (token.StartsWith("--lua-init=", StringComparison.OrdinalIgnoreCase))
@@ -581,32 +675,20 @@ namespace ApexConnect.Services
                 }
             }
 
-            bool replaced = false;
+            // Insert imported [Googlevideo, Youtube] blocks immediately before Domain TLS (keeping WS & Domain Quic intact)
+            int insertAt = discordBlocks.Count;
             for (int i = 0; i < discordBlocks.Count; i++)
             {
-                if (discordBlocks[i].IndexOf("list-google.txt", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (HasProfileName(discordBlocks[i], "Domain TLS"))
                 {
-                    discordBlocks[i] = ytGoogleBlock;
-                    replaced = true;
+                    insertAt = i;
                     break;
                 }
             }
-            if (!replaced)
-            {
-                int insertAt = discordBlocks.Count;
-                for (int i = 0; i < discordBlocks.Count; i++)
-                {
-                    if (discordBlocks[i].IndexOf("list-general.txt", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                        discordBlocks[i].IndexOf("--filter-tcp=", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        insertAt = i;
-                        break;
-                    }
-                }
-                discordBlocks.Insert(insertAt, ytGoogleBlock);
-            }
+            for (int j = 0; j < importedYtBlocks.Count; j++)
+                discordBlocks.Insert(insertAt + j, importedYtBlocks[j]);
 
-            return ResolveTemplatePlaceholders(string.Join(" --new ", discordBlocks), bin, lists);
+            return ResolveTemplatePlaceholders(string.Join(" --new ", discordBlocks), bin, lists, wsModeOverride);
         }
 
         public static void Start(string presetName)
@@ -631,17 +713,20 @@ namespace ApexConnect.Services
                 string root = EnsureExtracted();
                 // Kill previous winws2.exe/winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
                 StopProcessOnly();
+                _activePresetName = null;
+                _activeYoutubeWsMode = null;
                 // cygwin1.dll shared memory needs ~300ms to tear down, otherwise winws2 dies with 0xC0000142
                 Thread.Sleep(300);
 
                 string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
+                string effectiveWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
                 string bin = Path.Combine(root, "bin") + "\\";
                 string lists = Path.Combine(root, "lists") + "\\";
                 string winwsExe = Path.Combine(bin, "winws2.exe");
                 if (!File.Exists(winwsExe))
                     winwsExe = Path.Combine(bin, "winws.exe");
 
-                string args = BuildPresetArguments(resolvedName, bin, lists);
+                string args = BuildPresetArguments(resolvedName, bin, lists, effectiveWsMode);
 
                 bool isAdmin = NetworkFixerService.IsAdministrator();
                 var psi = new ProcessStartInfo
@@ -662,7 +747,7 @@ namespace ApexConnect.Services
                 {
                     _winwsProcess = Process.Start(psi);
                     if (_winwsProcess == null)
-                        break;
+                        throw new InvalidOperationException("Не удалось запустить процесс winws2.exe.");
                     _winwsProcess.WaitForExit(250);
                     if (!_winwsProcess.HasExited)
                         break;
@@ -684,7 +769,7 @@ namespace ApexConnect.Services
                 }
 
                 _activePresetName = resolvedName;
-                _activeYoutubeWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
+                _activeYoutubeWsMode = effectiveWsMode;
                 LoggerService.Success("Встроенный DPI-движок (YouTube + Discord + голос UDP) запущен: " + resolvedName);
             }
         }
@@ -800,63 +885,76 @@ namespace ApexConnect.Services
         /// </summary>
         public static async Task<int> MeasureGooglevideoThroughputAsync(CancellationToken ct)
         {
-            try
+            string[] videoIds = { "aqz-KE-bpKQ", "LXb3EKWsInQ" };
+            using (var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                const string body = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"aqz-KE-bpKQ\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
-                string json;
-                using (var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
-                {
-                    req.Content = new StringContent(body, Encoding.UTF8, "application/json");
-                    using (var resp = await VideoProbeHttp.SendAsync(req, ct).ConfigureAwait(false))
-                    {
-                        if (!resp.IsSuccessStatusCode)
-                            return -1;
-                        json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    }
-                }
+                budgetCts.CancelAfter(18000);
+                CancellationToken bct = budgetCts.Token;
 
-                Match m = Regex.Match(json ?? "", "\"url\"\\s*:\\s*\"(https://[^\"]+googlevideo\\.com/videoplayback[^\"]+)\"");
-                if (!m.Success)
-                    return -1;
-                string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
-
-                // Measure the media URL actually returned by the player.
-                string targetUrl = rawUrl + "&range=0-3145727";
-                for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
+                for (int vIdx = 0; vIdx < videoIds.Length && !bct.IsCancellationRequested; vIdx++)
                 {
                     try
                     {
-                        var sw = Stopwatch.StartNew();
-                        using (var req = new HttpRequestMessage(HttpMethod.Get, targetUrl))
+                        string body = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"" + videoIds[vIdx] + "\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+                        string json;
+                        using (var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
                         {
-                            req.Headers.ConnectionClose = true;
-                            using (var resp = await VideoProbeHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false))
+                            req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                            using (var resp = await VideoProbeHttp.SendAsync(req, bct).ConfigureAwait(false))
                             {
-                                if ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300)
+                                if (!resp.IsSuccessStatusCode)
+                                    continue;
+                                json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            }
+                        }
+
+                        Match m = Regex.Match(json ?? "", "\"url\"\\s*:\\s*\"(https://[^\"]+googlevideo\\.com/videoplayback[^\"]+)\"");
+                        if (!m.Success)
+                            continue;
+                        string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
+                        string targetUrl = rawUrl + "&range=0-3145727";
+
+                        for (int attempt = 0; attempt < 2 && !bct.IsCancellationRequested; attempt++)
+                        {
+                            try
+                            {
+                                var sw = Stopwatch.StartNew();
+                                using (var req = new HttpRequestMessage(HttpMethod.Get, targetUrl))
                                 {
-                                    byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                                    sw.Stop();
-                                    if (data != null && data.Length >= 500000)
+                                    req.Headers.ConnectionClose = true;
+                                    using (var resp = await VideoProbeHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, bct).ConfigureAwait(false))
                                     {
-                                        double sec = Math.Max(0.001, sw.Elapsed.TotalSeconds);
-                                        return (int)Math.Max(1, data.Length / 1024.0 / sec);
+                                        if ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300)
+                                        {
+                                            byte[] data = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                            sw.Stop();
+                                            if (data != null && data.Length >= 500000)
+                                            {
+                                                double sec = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+                                                return (int)Math.Max(1, data.Length / 1024.0 / sec);
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                            catch
+                            {
+                                if (bct.IsCancellationRequested)
+                                    return -1;
+                            }
+                            if (attempt == 0)
+                            {
+                                try { await Task.Delay(150, bct).ConfigureAwait(false); } catch { return -1; }
                             }
                         }
                     }
                     catch
                     {
-                        if (ct.IsCancellationRequested)
+                        if (bct.IsCancellationRequested)
                             return -1;
-                    }
-                    if (attempt < 2)
-                    {
-                        try { await Task.Delay(150, ct).ConfigureAwait(false); } catch { return -1; }
                     }
                 }
             }
-            catch { }
             return -1;
         }
 
@@ -897,7 +995,9 @@ namespace ApexConnect.Services
         private static bool IsExpectedProbeResponse(string url, int code)
         {
             if (url.EndsWith("/generate_204", StringComparison.Ordinal)) return code == 204;
-            return (code >= 200 && code < 300) || (url == "https://gateway.discord.gg/" && code == 426);
+            if (url == "https://gateway.discord.gg/")
+                return (code >= 200 && code < 300) || code == 400 || code == 404 || code == 405 || code == 426;
+            return code >= 200 && code < 300;
         }
 
         private static async Task<int> ProbeSingleUrlTimedAsync(HttpClient http, string url, CancellationToken ct)
@@ -1038,22 +1138,13 @@ namespace ApexConnect.Services
                 if (i == 0 && sc.AllDiscordOk && !sc.YouTubeOk)
                 {
                     DpiProbeScore wsBest = await TryAlternativeYoutubeWsModesAsync(preset, initialWsMode, onAttemptPreset, ct, stopIfApexRunning).ConfigureAwait(false);
-                    if (wsBest != null)
+                    if (wsBest != null && wsBest.AllOk)
                     {
-                        if (wsBest.Score > bestScore.Score)
-                        {
-                            bestScore = wsBest;
-                            bestPreset = preset;
-                            bestWsMode = _youtubeWsMode;
-                        }
-                        if (wsBest.AllOk)
-                        {
-                            result.FoundFull = true;
-                            result.SelectedPreset = preset;
-                            result.SelectedYoutubeWsMode = _youtubeWsMode;
-                            result.BestScore = wsBest;
-                            return result;
-                        }
+                        result.FoundFull = true;
+                        result.SelectedPreset = preset;
+                        result.SelectedYoutubeWsMode = _youtubeWsMode;
+                        result.BestScore = wsBest;
+                        return result;
                     }
                     SetYoutubeWsMode(initialWsMode);
                 }
@@ -1137,14 +1228,15 @@ namespace ApexConnect.Services
                 }
             }
 
-            // Apply best partial strategy if any worked, otherwise restore caller's original preset
-            string restoreTarget = bestScore.Score > 0 ? bestPreset : currentPreset;
-            string restoreWs = bestScore.Score > 0 ? bestWsMode : initialWsMode;
+            // Apply best partial strategy if any worked, otherwise restore caller's original preset (also on cancellation unless Apex is running)
+            string restoreTarget = (!ct.IsCancellationRequested && bestScore.Score > 0) ? bestPreset : currentPreset;
+            string restoreWs = (!ct.IsCancellationRequested && bestScore.Score > 0) ? bestWsMode : initialWsMode;
             SetYoutubeWsMode(restoreWs);
-            if (!ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()))
+            if (!(stopIfApexRunning && IsApexRunning()))
             {
                 bool needRestart = !string.IsNullOrWhiteSpace(restoreTarget) &&
-                    (!string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase) ||
+                    (!IsRunning() ||
+                     !string.Equals(_activePresetName, restoreTarget, StringComparison.OrdinalIgnoreCase) ||
                      !string.Equals(_activeYoutubeWsMode, restoreWs, StringComparison.OrdinalIgnoreCase));
                 if (needRestart)
                 {

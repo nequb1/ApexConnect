@@ -87,7 +87,15 @@ namespace ApexConnect.Services
             if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.None))
                 return false;
             byte[] b = ip.GetAddressBytes();
-            if (b[0] == 0 || b[0] == 127)
+            if (b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224)
+                return false;
+            if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) // CGNAT 100.64.0.0/10
+                return false;
+            if (b[0] == 169 && b[1] == 254) // Link-local 169.254.0.0/16
+                return false;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) // RFC 1918 172.16.0.0/12
+                return false;
+            if (b[0] == 192 && b[1] == 168) // RFC 1918 192.168.0.0/16
                 return false;
             return true;
         }
@@ -206,16 +214,18 @@ namespace ApexConnect.Services
 
         private static void PruneCacheIfNeeded()
         {
-            if (Cache.Count <= 512)
+            int remaining = Cache.Count;
+            if (remaining <= 512)
                 return;
 
             DateTime now = DateTime.UtcNow;
             foreach (var kv in Cache)
             {
-                if (kv.Value.ExpiresAt <= now || Cache.Count > 512)
+                if (kv.Value.ExpiresAt <= now || remaining > 512)
                 {
                     CacheEntry removed;
-                    Cache.TryRemove(kv.Key, out removed);
+                    if (Cache.TryRemove(kv.Key, out removed))
+                        remaining--;
                 }
             }
         }

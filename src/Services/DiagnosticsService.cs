@@ -307,9 +307,13 @@ namespace ApexConnect.Services
                 byte[] buf = new byte[2048];
                 int total = 0;
                 bool headerComplete = false;
+                var headerSw = Stopwatch.StartNew();
                 while (total < buf.Length)
                 {
-                    int n = await ReadWithTimeoutAsync(ns, buf, total, 1, 4500).ConfigureAwait(false);
+                    int remainingMs = 4500 - (int)headerSw.ElapsedMilliseconds;
+                    if (remainingMs <= 0)
+                        throw new System.TimeoutException("Таймаут чтения ответа CONNECT от прокси");
+                    int n = await ReadWithTimeoutAsync(ns, buf, total, 1, remainingMs).ConfigureAwait(false);
                     if (n <= 0)
                         throw new Exception("Прокси закрыл соединение до ответа CONNECT");
                     total += n;
@@ -429,10 +433,21 @@ namespace ApexConnect.Services
                 if (File.Exists(hostsPath))
                 {
                     string[] lines = File.ReadAllLines(hostsPath);
-                    bool hasExternalEa = lines.Any(l => NetworkFixerService.IsEaRespawnHostsLine(l));
-                    bool managedByUs = lines.Any(l => l.Contains("# BEGIN APEXCONNECT"));
+                    bool inOurBlock = false;
+                    bool hasExternalEa = false;
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string trimmed = lines[i].Trim();
+                        if (trimmed == "# BEGIN APEXCONNECT") { inOurBlock = true; continue; }
+                        if (trimmed == "# END APEXCONNECT") { inOurBlock = false; continue; }
+                        if (!inOurBlock && NetworkFixerService.IsEaRespawnHostsLine(lines[i]))
+                        {
+                            hasExternalEa = true;
+                            break;
+                        }
+                    }
 
-                    if (hasExternalEa && !managedByUs)
+                    if (hasExternalEa)
                     {
                         items.Add(new ConflictItem
                         {

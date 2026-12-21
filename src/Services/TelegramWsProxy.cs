@@ -276,48 +276,58 @@ namespace ApexConnect.Services
             _cts = new CancellationTokenSource();
 
             int port = _config.TgWsPort > 1024 && _config.TgWsPort < 65535 ? _config.TgWsPort : 1443;
+            TcpListener listener = null;
             // Retry the configured port briefly on rapid restarts so Telegram Desktop doesn't lose its 127.0.0.1:1443 route
-            for (int retry = 0; retry < 3 && _listener == null; retry++)
+            for (int retry = 0; retry < 3 && listener == null; retry++)
             {
                 try
                 {
-                    _listener = new TcpListener(IPAddress.Loopback, port);
-                    _listener.Start();
+                    listener = new TcpListener(IPAddress.Loopback, port);
+                    listener.Start();
                     ListenPort = port;
                     break;
                 }
                 catch
                 {
-                    _listener = null;
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    listener = null;
                     if (retry < 2) Thread.Sleep(150);
                 }
             }
-            for (int attempt = 1; attempt < 5 && _listener == null; attempt++)
+            for (int attempt = 1; attempt < 5 && listener == null; attempt++)
             {
                 try
                 {
-                    _listener = new TcpListener(IPAddress.Loopback, port + attempt);
-                    _listener.Start();
+                    listener = new TcpListener(IPAddress.Loopback, port + attempt);
+                    listener.Start();
                     ListenPort = port + attempt;
                     break;
                 }
                 catch
                 {
-                    _listener = null;
+                    try { if (listener != null) listener.Stop(); } catch { }
+                    listener = null;
                 }
             }
 
-            if (_listener == null)
+            if (listener == null)
                 throw new InvalidOperationException("Не удалось открыть порт TG WS Proxy.");
 
+            _listener = listener;
+            CancellationToken runToken = _cts.Token;
             IsRunning = true;
             if (ListenPort != port)
                 LoggerService.Warn(string.Format("TG WS Proxy: порт {0} был занят — выбран свободный 127.0.0.1:{1}", port, ListenPort));
             else
                 LoggerService.Success(string.Format("TG WS Proxy (MTProto -> WebSocket) запущен на 127.0.0.1:{0}", ListenPort));
-            Task.Run(() => AcceptLoopAsync(_cts.Token));
-            Task.Run(() => BackgroundWarmupCfDomainsAsync(_cts.Token));
-            Task.Run(() => PeriodicHealthMonitorAsync(_cts.Token));
+            Task.Run(() => AcceptLoopAsync(listener, runToken));
+            Task.Run(() => BackgroundWarmupCfDomainsAsync(runToken));
+            Task.Run(() => PeriodicHealthMonitorAsync(runToken));
+        }
+
+        public static void ClearCachedDcRoutes()
+        {
+            _lastWorkingRoutePerDc.Clear();
         }
 
         public void Stop()
@@ -325,7 +335,8 @@ namespace ApexConnect.Services
             if (!IsRunning) return;
             var cts = Interlocked.Exchange(ref _cts, null);
             try { if (cts != null) cts.Cancel(); } catch { }
-            try { if (_listener != null) _listener.Stop(); } catch { }
+            var listener = Interlocked.Exchange(ref _listener, null);
+            try { if (listener != null) listener.Stop(); } catch { }
             // Do not dispose cts synchronously while detached connection tasks may still call CreateLinkedTokenSource(ct)
             IsRunning = false;
             LoggerService.Info("TG WS Proxy остановлен.");
@@ -735,17 +746,27 @@ namespace ApexConnect.Services
             return false;
         }
 
-        private async Task AcceptLoopAsync(CancellationToken ct)
+        private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
+                bool backoff = false;
                 try
                 {
-                    TcpClient client = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                    TcpClient client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
                     var unused = Task.Run(() => HandleMtprotoClientAsync(client, ct));
                 }
                 catch (ObjectDisposedException) { break; }
-                catch { if (ct.IsCancellationRequested) break; }
+                catch (InvalidOperationException) { break; }
+                catch
+                {
+                    if (ct.IsCancellationRequested) break;
+                    backoff = true;
+                }
+                if (backoff)
+                {
+                    try { await Task.Delay(50, ct).ConfigureAwait(false); } catch { break; }
+                }
             }
         }
 
@@ -905,7 +926,10 @@ namespace ApexConnect.Services
             AesCtrCipher dec, enc;
             if (!TryExtractObfuscated2Dc(init64, null, out signedDc, out protoTag, out dec, out enc))
             {
-                signedDc = GuessDcFromIp(targetIp);
+                if (dec != null) dec.Dispose();
+                if (enc != null) enc.Dispose();
+                // Non-obfuscated2 traffic (e.g. HTTP/TLS to Telegram IP): hand back to normal proxy relay
+                return init64;
             }
             if (dec != null) dec.Dispose();
             if (enc != null) enc.Dispose();
@@ -1772,7 +1796,9 @@ namespace ApexConnect.Services
             if (!headerEndFound)
                 return "WS заголовок > 4KB";
             string resp = Encoding.ASCII.GetString(buf, 0, total);
-            if (resp.StartsWith("HTTP/1.1 101", StringComparison.OrdinalIgnoreCase))
+            if (resp.StartsWith("HTTP/1.1 101", StringComparison.OrdinalIgnoreCase) &&
+                resp.IndexOf("websocket", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                resp.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "OK";
             int cr = resp.IndexOf('\r');
             return cr > 0 ? resp.Substring(0, cr) : resp;

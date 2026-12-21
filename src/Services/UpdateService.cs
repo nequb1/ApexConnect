@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +20,7 @@ namespace ApexConnect.Services
         public string CurrentVersion { get; set; }
         public string LatestVersion { get; set; }
         public string DownloadUrl { get; set; }
+        public string ExpectedSha256 { get; set; }
         public string HtmlUrl { get; set; }
         public string ReleaseNotes { get; set; }
         public string Error { get; set; }
@@ -26,9 +28,12 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "4.0.1";
-        public const string DisplayVersion = "4.0.1";
+        public const string CurrentVersion = "6.0.0";
+        public const string DisplayVersion = "6.0.0";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
+
+        private static readonly Dictionary<string, string> ExpectedSha256ByUrl =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
 
@@ -77,28 +82,38 @@ namespace ApexConnect.Services
                     if (root.ContainsKey("assets") && root["assets"] is ArrayList)
                     {
                         string setupUrl = "";
+                        string setupSha = "";
                         foreach (object item in (ArrayList)root["assets"])
                         {
                             var asset = item as Dictionary<string, object>;
                             if (asset == null) continue;
                             string name = asset.ContainsKey("name") ? Convert.ToString(asset["name"]) : "";
                             string dl = asset.ContainsKey("browser_download_url") ? Convert.ToString(asset["browser_download_url"]) : "";
+                            string digest = asset.ContainsKey("digest") ? Convert.ToString(asset["digest"]) : "";
+                            string sha256 = (!string.IsNullOrEmpty(digest) && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                                ? digest.Substring(7).Trim().ToLowerInvariant()
+                                : "";
                             if (string.Equals(name, "ApexConnect.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
                             {
                                 result.DownloadUrl = dl;
+                                result.ExpectedSha256 = sha256;
                                 result.IsInstallerAsset = false;
+                                if (!string.IsNullOrEmpty(sha256)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[dl] = sha256; }
                                 break;
                             }
                             if (string.Equals(name, "ApexConnectSetup.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
                             {
                                 setupUrl = dl;
+                                setupSha = sha256;
                             }
                         }
 
                         if (string.IsNullOrEmpty(result.DownloadUrl) && !string.IsNullOrEmpty(setupUrl))
                         {
                             result.DownloadUrl = setupUrl;
+                            result.ExpectedSha256 = setupSha;
                             result.IsInstallerAsset = true;
+                            if (!string.IsNullOrEmpty(setupSha)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[setupUrl] = setupSha; }
                         }
                     }
 
@@ -120,10 +135,21 @@ namespace ApexConnect.Services
             return result;
         }
 
-        public static async Task DownloadAndScheduleInstallAsync(string downloadUrl, bool isInstallerAsset, Action<int> onProgress, CancellationToken ct)
+        public static async Task DownloadAndScheduleInstallAsync(string downloadUrl, bool isInstallerAsset, Action<int> onProgress, CancellationToken ct, string expectedSha256 = null)
         {
             if (string.IsNullOrWhiteSpace(downloadUrl))
                 throw new InvalidOperationException("Ссылка на обновление отсутствует.");
+            if (!downloadUrl.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase) &&
+                !downloadUrl.StartsWith("https://objects.githubusercontent.com/", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Недопустимый источник обновления (разрешён только GitHub HTTPS).");
+
+            if (string.IsNullOrWhiteSpace(expectedSha256))
+            {
+                lock (ExpectedSha256ByUrl)
+                {
+                    ExpectedSha256ByUrl.TryGetValue(downloadUrl, out expectedSha256);
+                }
+            }
 
             string updateDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -209,6 +235,18 @@ namespace ApexConnect.Services
             {
                 if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z')
                     throw new InvalidOperationException("Скачанный файл не является исполняемым PE-файлом.");
+
+                if (!string.IsNullOrWhiteSpace(expectedSha256))
+                {
+                    fs.Position = 0;
+                    using (var sha = SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(fs);
+                        string actualHex = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                        if (!string.Equals(actualHex, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("Контрольная сумма SHA-256 файла обновления не совпадает.");
+                    }
+                }
             }
 
             string currentExe = Assembly.GetExecutingAssembly().Location;
@@ -233,6 +271,8 @@ namespace ApexConnect.Services
             string exeDir = Path.GetDirectoryName(currentExe) ?? "";
             bool needsExeAdmin = !NetworkFixerService.IsAdministrator() && IsProtectedInstallDir(exeDir);
 
+            string safeNewExe = newExe.Replace("%", "%%");
+            string safeCurrentExe = currentExe.Replace("%", "%%");
             string script = string.Format(
                 "@echo off\r\n" +
                 "chcp 65001 > nul\r\n" +
@@ -247,17 +287,17 @@ namespace ApexConnect.Services
                 "copy /y \"{1}\" \"{2}\" > nul 2>&1\r\n" +
                 "if not errorlevel 1 (\r\n" +
                 "  del /f /q \"{1}\" > nul 2>&1\r\n" +
-                "  goto launch\r\n" +
+                "  start \"\" \"{2}\"\r\n" +
+                "  goto cleanup\r\n" +
                 ")\r\n" +
                 "set /a RETRIES+=1\r\n" +
                 "if %RETRIES% LSS 6 (\r\n" +
                 "  ping 127.0.0.1 -n 2 > nul\r\n" +
                 "  goto copyloop\r\n" +
                 ")\r\n" +
-                ":launch\r\n" +
-                "start \"\" \"{2}\"\r\n" +
+                ":cleanup\r\n" +
                 "del \"%~f0\"\r\n",
-                pid, newExe, currentExe);
+                pid, safeNewExe, safeCurrentExe);
 
             File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
 

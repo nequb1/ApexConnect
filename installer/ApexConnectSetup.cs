@@ -22,9 +22,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("4.0.1.0")]
-[assembly: AssemblyFileVersion("4.0.1.0")]
-[assembly: AssemblyInformationalVersion("4.0.1")]
+[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyFileVersion("6.0.0.0")]
+[assembly: AssemblyInformationalVersion("6.0.0")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +194,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "4.0.1";
+        private const string AppVersion = "6.0.0";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -343,40 +343,58 @@ namespace ApexConnectInstaller
             _uninstallMachineScope = !string.IsNullOrEmpty(progFiles) &&
                 selfDir.StartsWith(progFiles, StringComparison.OrdinalIgnoreCase);
 
+            bool selfHasApp = !string.IsNullOrEmpty(selfDir) &&
+                File.Exists(System.IO.Path.Combine(selfDir, "ApexConnect.exe"));
+
+            string hklmLoc = null;
             try
             {
                 using (var hklm = Registry.LocalMachine.OpenSubKey(UninstallSubKey))
                 {
-                    if (hklm != null)
-                    {
-                        string loc = hklm.GetValue("InstallLocation") as string;
-                        if (!string.IsNullOrEmpty(loc))
-                        {
-                            _uninstallTargetDir = loc;
-                            _uninstallMachineScope = true;
-                            return;
-                        }
-                    }
+                    if (hklm != null) hklmLoc = hklm.GetValue("InstallLocation") as string;
                 }
             }
             catch { }
 
+            string hkcuLoc = null;
             try
             {
                 using (var hkcu = Registry.CurrentUser.OpenSubKey(UninstallSubKey))
                 {
-                    if (hkcu != null)
-                    {
-                        string loc = hkcu.GetValue("InstallLocation") as string;
-                        if (!string.IsNullOrEmpty(loc))
-                        {
-                            _uninstallTargetDir = loc;
-                            _uninstallMachineScope = false;
-                        }
-                    }
+                    if (hkcu != null) hkcuLoc = hkcu.GetValue("InstallLocation") as string;
                 }
             }
             catch { }
+
+            // Prioritize the directory where this Uninstall.exe actually lives to avoid removing a different installation
+            if (selfHasApp)
+            {
+                _uninstallTargetDir = selfDir;
+                if (!string.IsNullOrEmpty(hklmLoc) &&
+                    string.Equals(selfDir.TrimEnd('\\'), hklmLoc.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    _uninstallMachineScope = true;
+                }
+                else if (!string.IsNullOrEmpty(hkcuLoc) &&
+                    string.Equals(selfDir.TrimEnd('\\'), hkcuLoc.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    _uninstallMachineScope = false;
+                }
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(hklmLoc))
+            {
+                _uninstallTargetDir = hklmLoc;
+                _uninstallMachineScope = true;
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(hkcuLoc))
+            {
+                _uninstallTargetDir = hkcuLoc;
+                _uninstallMachineScope = false;
+            }
         }
 
         private void BuildShell()
@@ -1567,9 +1585,33 @@ namespace ApexConnectInstaller
                 string targetExe = System.IO.Path.Combine(targetDir, "ApexConnect.exe");
                 string targetCfg = System.IO.Path.Combine(targetDir, "ApexConnect.exe.config");
                 string targetUninst = System.IO.Path.Combine(targetDir, "Uninstall.exe");
+                string tmpExe = targetExe + ".update.tmp";
+                string bakExe = targetExe + ".update.bak";
+                string tmpCfg = targetCfg + ".update.tmp";
 
-                ExtractResourceToFile("ApexConnect.exe", targetExe);
-                ExtractResourceToFile("ApexConnect.exe.config", targetCfg);
+                ExtractResourceToFile("ApexConnect.exe", tmpExe);
+                ExtractResourceToFile("ApexConnect.exe.config", tmpCfg);
+                try
+                {
+                    if (File.Exists(targetExe))
+                        File.Replace(tmpExe, targetExe, bakExe, true);
+                    else
+                        File.Move(tmpExe, targetExe);
+
+                    if (File.Exists(targetCfg))
+                        File.Replace(tmpCfg, targetCfg, null, true);
+                    else
+                        File.Move(tmpCfg, targetCfg);
+
+                    try { if (File.Exists(bakExe)) File.Delete(bakExe); } catch { }
+                }
+                catch
+                {
+                    try { if (File.Exists(bakExe) && !File.Exists(targetExe)) File.Move(bakExe, targetExe); } catch { }
+                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                    try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
+                    throw;
+                }
                 string selfPath = Assembly.GetExecutingAssembly().Location;
                 if (!string.Equals(selfPath, targetUninst, StringComparison.OrdinalIgnoreCase) && File.Exists(targetUninst))
                 {

@@ -192,6 +192,15 @@ namespace ApexConnect.Services
 
             string[] allLines = File.ReadAllLines(HostsPath);
             var result = new List<string>();
+            bool hasPairedEnd = false;
+            int firstBegin = -1;
+            for (int i = 0; i < allLines.Length; i++)
+            {
+                string t = allLines[i].Trim();
+                if (firstBegin < 0 && t == BeginMarker) firstBegin = i;
+                else if (firstBegin >= 0 && t == EndMarker) { hasPairedEnd = true; break; }
+            }
+
             bool inBlock = false;
             for (int i = 0; i < allLines.Length; i++)
             {
@@ -199,7 +208,9 @@ namespace ApexConnect.Services
                 string trimmed = line.Trim();
                 if (trimmed == BeginMarker)
                 {
-                    inBlock = true;
+                    // Only enter block-skipping mode if a matching EndMarker exists, so a corrupted marker never truncates user hosts
+                    if (hasPairedEnd)
+                        inBlock = true;
                     continue;
                 }
                 if (trimmed == EndMarker)

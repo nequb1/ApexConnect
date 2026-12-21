@@ -265,20 +265,20 @@ namespace ApexConnect.Services
         {
             const string defaultSecret = "e667e2a08249e263573165bad243eca0";
             string clean = (secretHex ?? "").Trim().ToLowerInvariant();
-            string prefix = "dd";
-            if (clean.StartsWith("ee"))
+
+            // TelegramWsProxy implements obfuscated2 (dd), not Fake-TLS (ee).
+            // Only strip dd/ee prefix when length indicates a prefixed secret (>=34 hex chars),
+            // so a random 32-hex key starting with "dd" or "ee" is never truncated and reset.
+            if (clean.Length == 34 && clean.StartsWith("dd"))
             {
-                prefix = "ee";
                 clean = clean.Substring(2);
             }
-            else if (clean.StartsWith("dd"))
+            else if (clean.Length >= 34 && clean.StartsWith("ee"))
             {
-                clean = clean.Substring(2);
+                clean = clean.Substring(2, 32);
             }
 
-            bool validHex = prefix == "ee"
-                ? (clean.Length >= 32 && (clean.Length % 2) == 0)
-                : (clean.Length == 32);
+            bool validHex = clean.Length == 32;
             if (validHex)
             {
                 foreach (char ch in clean)
@@ -293,7 +293,7 @@ namespace ApexConnect.Services
 
             if (!validHex)
                 return "dd" + defaultSecret;
-            return prefix + clean;
+            return "dd" + clean;
         }
 
         public static string BuildTelegramMtprotoUri(int port, string secretHex)
