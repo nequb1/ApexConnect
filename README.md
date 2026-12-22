@@ -1,4 +1,4 @@
-# ApexConnect v6.0.0
+# ApexConnect v6.0.1
 
 Проверка доступности и замер скорости выводятся отдельно. Короткий прямой замер не гарантирует воспроизведение в 4K. Низкая скорость сама по себе больше не запускает перебор режимов при старте. Ручной подбор WS временно перезапускает сетевой движок.
 
@@ -37,7 +37,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 В проекте использованы компоненты, стратегии и наработки следующих открытых проектов (полные тексты лицензий и копирайты — в **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**):
 
 - **[Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)** (`MIT License`, `Copyright (c) 2024-2026 Flowseal`) — стратегии DPI-обхода (`presets.tsv`), списки доменов и `.bin`-пакеты.
-- **[bol-van/zapret](https://github.com/bol-van/zapret)** (`MIT License`, `Copyright (c) 2016-2026 bol-van`) — движок `winws.exe`.
+- **[bol-van/zapret](https://github.com/bol-van/zapret)** (`MIT License`, `Copyright (c) 2016-2026 bol-van`) — движок `winws2.exe`.
 - **[Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)** (`MIT License`, `Copyright (c) 2026 Flowseal`) — принцип MTProto -> WebSocket маршрутизации Telegram и CF-пула.
 - **[basil00/WinDivert](https://github.com/basil00/WinDivert)** (`LGPL-3.0 / GPL-2.0 / MPL-2.0`) — немодифицированные `WinDivert.dll` и `WinDivert64.sys`.
-- **[Cygwin](https://cygwin.com/)** (`GPL-3.0-or-later with Cygwin exception`) — немодифицированная `cygwin1.dll`, требуемая для `winws.exe`.
+- **[Cygwin](https://cygwin.com/)** (`GPL-3.0-or-later with Cygwin exception`) — немодифицированная `cygwin1.dll`, требуемая для `winws2.exe`.

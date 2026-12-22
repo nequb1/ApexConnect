@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -48,6 +49,7 @@ namespace ApexConnect.Services
     public class PresetAutoSearchResult
     {
         public bool FoundFull { get; set; }
+        public bool AppliedSuccessfully { get; set; }
         public string SelectedPreset { get; set; }
         public string SelectedYoutubeWsMode { get; set; }
         public DpiProbeScore BestScore { get; set; }
@@ -85,14 +87,33 @@ namespace ApexConnect.Services
             "engine");
 
         private static readonly string VersionMarker = Path.Combine(EngineRoot, ".bundle_version");
-        private static readonly object StartLock = new object();
+        internal static readonly object StartLock = new object();
         private static readonly object PresetCacheLock = new object();
+        private static readonly object ProbeScoreLock = new object();
         private static Process _winwsProcess;
+        private static int _ownedWinwsPid;
+        private static DateTime _ownedWinwsStartTimeUtc;
+        private static long _engineGeneration;
+        private static volatile bool _shuttingDown;
         private static volatile string _activePresetName = "";
         private static volatile string _activeYoutubeWsMode = DefaultYoutubeWsMode;
         private static volatile DpiProbeScore _lastProbeScore;
         private static Dictionary<string, string> _presetArgsCache;
         private static string[] _loadedPresetNames;
+        private static Dictionary<string, string> _expectedBundleHashes;
+
+        public static void MarkShuttingDown()
+        {
+            lock (StartLock)
+            {
+                _shuttingDown = true;
+            }
+        }
+
+        public static bool IsShuttingDown
+        {
+            get { return _shuttingDown; }
+        }
 
         private static readonly string[] DefaultPresetNames =
         {
@@ -181,123 +202,233 @@ namespace ApexConnect.Services
             return HybridPrefix + (discordPreset ?? "").Trim() + HybridSeparator + (youtubePreset ?? "").Trim();
         }
 
-        public static string EnsureExtracted()
+        private static bool IsIntegrityCheckedEntry(string entryFullName)
         {
-            string winwsExe = Path.Combine(EngineRoot, "bin", "winws2.exe");
-            string luaCompFile = Path.Combine(EngineRoot, "lua", "wssize-compensate.lua");
-            string luaBlobsFile = Path.Combine(EngineRoot, "lua", "blobs.lua");
-            string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
-            bool needsExtract = !File.Exists(winwsExe) ||
-                                !File.Exists(luaCompFile) ||
-                                !File.Exists(luaBlobsFile) ||
-                                !File.Exists(presetsPath) ||
-                                !File.Exists(VersionMarker) ||
-                                File.ReadAllText(VersionMarker).Trim() != BundleVersion;
+            string norm = (entryFullName ?? "").Replace('/', '\\');
+            if (norm.Equals("presets.tsv", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (norm.StartsWith("bin\\", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (norm.StartsWith("lua\\", StringComparison.OrdinalIgnoreCase) &&
+                !norm.Equals(@"lua\wssize-retry.lua", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
 
-            if (!needsExtract)
-            {
-                EnsurePresetsLoaded(true);
-                EnsureGameExclusionsInLists(EngineRoot);
-                return EngineRoot;
-            }
+        private static Dictionary<string, string> GetExpectedBundleHashes()
+        {
+            if (_expectedBundleHashes != null)
+                return _expectedBundleHashes;
 
-            // Preserve user custom domain lists across bundle upgrades
-            var preservedUserFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string[] userListNames = { "list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt" };
-            foreach (string uName in userListNames)
+            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName))
             {
-                string uPath = Path.Combine(EngineRoot, "lists", uName);
-                if (File.Exists(uPath))
+                if (resStream == null)
+                    throw new InvalidOperationException("Встроенный движок DPI не найден в ресурсах приложения.");
+
+                using (var ms = new MemoryStream())
                 {
-                    try { preservedUserFiles[uName] = File.ReadAllText(uPath, Encoding.UTF8); } catch { }
-                }
-            }
-
-            Stop();
-            Thread.Sleep(150);
-
-            if (Directory.Exists(EngineRoot))
-            {
-                try { Directory.Delete(EngineRoot, true); } catch { }
-            }
-            Directory.CreateDirectory(EngineRoot);
-
-            Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName);
-            if (resStream == null)
-                throw new InvalidOperationException("Встроенный движок DPI не найден в ресурсах приложения.");
-
-            string tempZip = Path.Combine(Path.GetTempPath(), "apexconnect_zapret_" + Guid.NewGuid().ToString("N") + ".zip");
-            try
-            {
-                using (resStream)
-                using (var fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write))
-                {
-                    resStream.CopyTo(fs);
-                }
-
-                bool anyExtractionFailed = false;
-                using (ZipArchive archive = ZipFile.OpenRead(tempZip))
-                {
-                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    resStream.CopyTo(ms);
+                    ms.Position = 0;
+                    using (var archive = new ZipArchive(ms, ZipArchiveMode.Read, false))
+                    using (var sha = SHA256.Create())
                     {
-                        if (string.IsNullOrEmpty(entry.Name))
-                            continue;
-                        string destPath = Path.Combine(EngineRoot, entry.FullName.Replace('/', '\\'));
-                        string destDir = Path.GetDirectoryName(destPath);
-                        if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
-                            Directory.CreateDirectory(destDir);
-                        bool extracted = false;
-                        for (int attempt = 0; attempt < 2 && !extracted; attempt++)
+                        foreach (ZipArchiveEntry entry in archive.Entries)
                         {
-                            try
+                            if (string.IsNullOrEmpty(entry.Name)) continue;
+                            string rel = entry.FullName.Replace('/', '\\');
+                            if (!IsIntegrityCheckedEntry(rel)) continue;
+                            using (Stream es = entry.Open())
                             {
-                                entry.ExtractToFile(destPath, true);
-                                extracted = true;
-                            }
-                            catch (IOException)
-                            {
-                                if (attempt == 0) { Thread.Sleep(200); continue; }
-                                if (!File.Exists(destPath))
-                                    throw;
-                                anyExtractionFailed = true;
-                                LoggerService.Warn("Не удалось обновить занятый файл движка: " + entry.FullName);
-                            }
-                            catch (UnauthorizedAccessException)
-                            {
-                                if (attempt == 0) { Thread.Sleep(200); continue; }
-                                if (!File.Exists(destPath))
-                                    throw;
-                                anyExtractionFailed = true;
-                                LoggerService.Warn("Нет доступа для обновления файла движка: " + entry.FullName);
+                                byte[] digest = sha.ComputeHash(es);
+                                hashes[rel] = BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
                             }
                         }
                     }
                 }
+            }
+            _expectedBundleHashes = hashes;
+            return hashes;
+        }
+
+        private static bool VerifyExtractedBundleIntegrity(string rootDir)
+        {
+            try
+            {
+                var expected = GetExpectedBundleHashes();
+                using (var sha = SHA256.Create())
+                {
+                    foreach (var kv in expected)
+                    {
+                        string filePath = Path.Combine(rootDir, kv.Key);
+                        if (!File.Exists(filePath))
+                            return false;
+                        using (var fs = File.OpenRead(filePath))
+                        {
+                            string actual = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                            if (!string.Equals(actual, kv.Value, StringComparison.OrdinalIgnoreCase))
+                            {
+                                LoggerService.Warn("Обнаружено несовпадение контрольной суммы файла движка: " + kv.Key);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string EnsureExtracted()
+        {
+            lock (StartLock)
+            {
+                // Recover from an interrupted swap if EngineRoot is missing but .prev backup exists
+                string backupDir = EngineRoot + ".prev";
+                if (!Directory.Exists(EngineRoot) && Directory.Exists(backupDir))
+                {
+                    try { Directory.Move(backupDir, EngineRoot); } catch { }
+                }
+
+                string winwsExe = Path.Combine(EngineRoot, "bin", "winws2.exe");
+                string luaCompFile = Path.Combine(EngineRoot, "lua", "wssize-compensate.lua");
+                string luaBlobsFile = Path.Combine(EngineRoot, "lua", "blobs.lua");
+                string presetsPath = Path.Combine(EngineRoot, "presets.tsv");
+                bool versionMatch = File.Exists(VersionMarker) &&
+                                    string.Equals(File.ReadAllText(VersionMarker).Trim(), BundleVersion, StringComparison.Ordinal);
+                bool needsExtract = !File.Exists(winwsExe) ||
+                                    !File.Exists(luaCompFile) ||
+                                    !File.Exists(luaBlobsFile) ||
+                                    !File.Exists(presetsPath) ||
+                                    !versionMatch ||
+                                    !VerifyExtractedBundleIntegrity(EngineRoot);
+
+                if (!needsExtract)
+                {
+                    EnsurePresetsLoaded(true);
+                    EnsureGameExclusionsInLists(EngineRoot);
+                    return EngineRoot;
+                }
+
+                // Preserve user custom domain lists across bundle upgrades; abort if reading an existing list fails
+                var preservedUserFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string[] userListNames = { "list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt" };
                 foreach (string uName in userListNames)
                 {
                     string uPath = Path.Combine(EngineRoot, "lists", uName);
-                    string saved;
-                    if (preservedUserFiles.TryGetValue(uName, out saved) && !string.IsNullOrWhiteSpace(saved))
+                    if (File.Exists(uPath))
                     {
-                        try { File.WriteAllText(uPath, saved, new UTF8Encoding(false)); } catch { }
-                    }
-                    else if (!File.Exists(uPath))
-                    {
-                        try { File.WriteAllText(uPath, "", new UTF8Encoding(false)); } catch { }
+                        preservedUserFiles[uName] = File.ReadAllText(uPath, Encoding.UTF8);
                     }
                 }
-                if (!anyExtractionFailed)
-                    File.WriteAllText(VersionMarker, BundleVersion, Encoding.UTF8);
-                EnsurePresetsLoaded(true);
-                EnsureGameExclusionsInLists(EngineRoot);
-                LoggerService.Info("Встроенный DPI-движок v2 (winws2 + GooglevideoWS) распакован (" + BuiltInPresets.Length + " стратегий): " + EngineRoot);
-            }
-            finally
-            {
-                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
-            }
 
-            return EngineRoot;
+                Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourceName);
+                if (resStream == null)
+                    throw new InvalidOperationException("Встроенный движок DPI не найден в ресурсах приложения.");
+
+                string parentDir = Path.GetDirectoryName(EngineRoot);
+                if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                    Directory.CreateDirectory(parentDir);
+
+                string stageDir = EngineRoot + ".stage." + Guid.NewGuid().ToString("N");
+                string tempZip = Path.Combine(parentDir ?? Path.GetTempPath(), "apexconnect_zapret_" + Guid.NewGuid().ToString("N") + ".zip");
+                bool swapped = false;
+                try
+                {
+                    Directory.CreateDirectory(stageDir);
+                    using (resStream)
+                    using (var fs = new FileStream(tempZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        resStream.CopyTo(fs);
+                    }
+
+                    using (ZipArchive archive = ZipFile.OpenRead(tempZip))
+                    {
+                        string fullStage = Path.GetFullPath(stageDir);
+                        foreach (ZipArchiveEntry entry in archive.Entries)
+                        {
+                            if (string.IsNullOrEmpty(entry.Name))
+                                continue;
+                            string destPath = Path.GetFullPath(Path.Combine(stageDir, entry.FullName.Replace('/', '\\')));
+                            if (!UpdateService.IsPathInsideDirectory(Path.GetDirectoryName(destPath), fullStage))
+                                throw new InvalidOperationException("Обнаружен недопустимый путь в архиве движка: " + entry.FullName);
+                            string destDir = Path.GetDirectoryName(destPath);
+                            if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir))
+                                Directory.CreateDirectory(destDir);
+                            entry.ExtractToFile(destPath, true);
+                        }
+                    }
+
+                    foreach (string uName in userListNames)
+                    {
+                        string uPath = Path.Combine(stageDir, "lists", uName);
+                        string saved;
+                        if (preservedUserFiles.TryGetValue(uName, out saved) && !string.IsNullOrWhiteSpace(saved))
+                        {
+                            File.WriteAllText(uPath, saved, new UTF8Encoding(false));
+                        }
+                        else if (!File.Exists(uPath))
+                        {
+                            File.WriteAllText(uPath, "", new UTF8Encoding(false));
+                        }
+                    }
+
+                    if (!VerifyExtractedBundleIntegrity(stageDir))
+                        throw new InvalidOperationException("Проверка целостности распакованного DPI-движка не пройдена.");
+
+                    EnsureGameExclusionsInLists(stageDir);
+                    File.WriteAllText(Path.Combine(stageDir, ".bundle_version"), BundleVersion, Encoding.UTF8);
+
+                    StopProcessOnly();
+                    Thread.Sleep(200);
+
+                    if (Directory.Exists(backupDir))
+                    {
+                        try { Directory.Delete(backupDir, true); } catch { }
+                    }
+
+                    bool movedOld = false;
+                    if (Directory.Exists(EngineRoot))
+                    {
+                        Directory.Move(EngineRoot, backupDir);
+                        movedOld = true;
+                    }
+                    try
+                    {
+                        Directory.Move(stageDir, EngineRoot);
+                        swapped = true;
+                    }
+                    catch
+                    {
+                        if (movedOld && !Directory.Exists(EngineRoot) && Directory.Exists(backupDir))
+                        {
+                            try { Directory.Move(backupDir, EngineRoot); } catch { }
+                        }
+                        throw;
+                    }
+
+                    if (Directory.Exists(backupDir))
+                    {
+                        try { Directory.Delete(backupDir, true); } catch { }
+                    }
+
+                    EnsurePresetsLoaded(true);
+                    LoggerService.Info("Встроенный DPI-движок v2 (winws2 + GooglevideoWS) проверен и распакован (" + BuiltInPresets.Length + " стратегий): " + EngineRoot);
+                }
+                finally
+                {
+                    try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
+                    if (!swapped && Directory.Exists(stageDir))
+                    {
+                        try { Directory.Delete(stageDir, true); } catch { }
+                    }
+                }
+
+                return EngineRoot;
+            }
         }
 
         private static void AppendMissingExactLines(string filePath, string[] required)
@@ -398,6 +529,32 @@ namespace ApexConnect.Services
                    NetworkFixerService.IsProcessRunning("r5apex_dx12");
         }
 
+        private static bool IsOurWinwsProcess(Process p)
+        {
+            if (p == null) return false;
+            try
+            {
+                if (p.HasExited) return false;
+                if (_ownedWinwsPid > 0 && p.Id == _ownedWinwsPid)
+                {
+                    try
+                    {
+                        if (Math.Abs((p.StartTime.ToUniversalTime() - _ownedWinwsStartTimeUtc).TotalSeconds) < 5)
+                            return true;
+                    }
+                    catch { return true; }
+                }
+                string fileName = p.MainModule != null ? p.MainModule.FileName : null;
+                if (string.IsNullOrEmpty(fileName)) return false;
+                string expectedDir = Path.GetFullPath(Path.Combine(EngineRoot, "bin"));
+                return UpdateService.IsPathInsideDirectory(Path.GetDirectoryName(fileName), expectedDir);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool IsRunning()
         {
             var proc = _winwsProcess;
@@ -410,8 +567,26 @@ namespace ApexConnect.Services
                 }
                 catch { }
             }
-            return NetworkFixerService.IsProcessRunning("winws2") ||
-                   NetworkFixerService.IsProcessRunning("winws");
+            foreach (string name in new[] { "winws2", "winws" })
+            {
+                Process[] procs = null;
+                try
+                {
+                    procs = Process.GetProcessesByName(name);
+                    foreach (Process p in procs)
+                    {
+                        if (IsOurWinwsProcess(p))
+                            return true;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (procs != null)
+                        foreach (Process p in procs) { try { p.Dispose(); } catch { } }
+                }
+            }
+            return false;
         }
 
         private static string ResolveTemplatePlaceholders(string template, string bin, string lists, string wsModeOverride = null)
@@ -709,69 +884,87 @@ namespace ApexConnect.Services
 
         private static void StartCore(string presetName)
         {
+            if (_shuttingDown)
+                throw new OperationCanceledException("Приложение завершается — запуск DPI-движка отменён.");
+
+            string root = EnsureExtracted();
+            if (!VerifyExtractedBundleIntegrity(root))
+                throw new InvalidOperationException("Нарушена целостность файлов DPI-движка — запуск отменён.");
+
+            Interlocked.Increment(ref _engineGeneration);
+            // Kill previous owned winws2.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
+            StopProcessOnly();
+            _activePresetName = null;
+            _activeYoutubeWsMode = null;
+            // cygwin1.dll shared memory needs ~300ms to tear down, otherwise winws2 dies with 0xC0000142
+            Thread.Sleep(300);
+
+            if (_shuttingDown)
+                throw new OperationCanceledException("Приложение завершается — запуск DPI-движка отменён.");
+
+            string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
+            string effectiveWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
+            string bin = Path.Combine(root, "bin") + "\\";
+            string lists = Path.Combine(root, "lists") + "\\";
+            string winwsExe = Path.Combine(bin, "winws2.exe");
+            if (!File.Exists(winwsExe))
+                winwsExe = Path.Combine(bin, "winws.exe");
+
+            string args = BuildPresetArguments(resolvedName, bin, lists, effectiveWsMode);
+
+            bool isAdmin = NetworkFixerService.IsAdministrator();
+            var psi = new ProcessStartInfo
             {
-                string root = EnsureExtracted();
-                // Kill previous winws2.exe/winws.exe without unloading the WinDivert kernel driver on every switch (prevents WFP DPC_WATCHDOG_VIOLATION freezes)
-                StopProcessOnly();
-                _activePresetName = null;
-                _activeYoutubeWsMode = null;
-                // cygwin1.dll shared memory needs ~300ms to tear down, otherwise winws2 dies with 0xC0000142
-                Thread.Sleep(300);
+                FileName = winwsExe,
+                Arguments = args,
+                WorkingDirectory = Path.Combine(root, "bin"),
+                UseShellExecute = !isAdmin,
+                CreateNoWindow = isAdmin,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
 
-                string resolvedName = string.IsNullOrWhiteSpace(presetName) ? BuiltInPresets[0] : presetName;
-                string effectiveWsMode = _youtubeWsMode ?? DefaultYoutubeWsMode;
-                string bin = Path.Combine(root, "bin") + "\\";
-                string lists = Path.Combine(root, "lists") + "\\";
-                string winwsExe = Path.Combine(bin, "winws2.exe");
-                if (!File.Exists(winwsExe))
-                    winwsExe = Path.Combine(bin, "winws.exe");
+            if (!isAdmin)
+                psi.Verb = "runas";
 
-                string args = BuildPresetArguments(resolvedName, bin, lists, effectiveWsMode);
+            const int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                if (_shuttingDown)
+                    throw new OperationCanceledException("Приложение завершается — запуск DPI-движка отменён.");
 
-                bool isAdmin = NetworkFixerService.IsAdministrator();
-                var psi = new ProcessStartInfo
+                _winwsProcess = Process.Start(psi);
+                if (_winwsProcess == null)
+                    throw new InvalidOperationException("Не удалось запустить процесс winws2.exe.");
+                try
                 {
-                    FileName = winwsExe,
-                    Arguments = args,
-                    WorkingDirectory = Path.Combine(root, "bin"),
-                    UseShellExecute = !isAdmin,
-                    CreateNoWindow = isAdmin,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-
-                if (!isAdmin)
-                    psi.Verb = "runas";
-
-                const int maxAttempts = 3;
-                for (int attempt = 1; attempt <= maxAttempts; attempt++)
-                {
-                    _winwsProcess = Process.Start(psi);
-                    if (_winwsProcess == null)
-                        throw new InvalidOperationException("Не удалось запустить процесс winws2.exe.");
-                    _winwsProcess.WaitForExit(250);
-                    if (!_winwsProcess.HasExited)
-                        break;
-
-                    int exitCode = _winwsProcess.ExitCode;
-                    try { _winwsProcess.Dispose(); } catch { }
-                    _winwsProcess = null;
-                    // 0xC0000142 (-1073741502) = cygwin DLL init failure after a too-fast restart: retry after a pause
-                    bool transient = exitCode == -1073741502;
-                    if (attempt < maxAttempts && transient)
-                    {
-                        LoggerService.Info(string.Format("winws2 не успел перезапуститься (код {0}), повтор {1}/{2}...", exitCode, attempt + 1, maxAttempts));
-                        NetworkFixerService.KillProcessesByName("winws2", "winws");
-                        Thread.Sleep(400);
-                        continue;
-                    }
-                    LoggerService.Warn(string.Format("winws.exe завершился сразу после запуска (код {0}) для стратегии: {1}", exitCode, resolvedName));
-                    throw new InvalidOperationException("DPI-движок завершился сразу после запуска (код " + exitCode + ").");
+                    _ownedWinwsPid = _winwsProcess.Id;
+                    _ownedWinwsStartTimeUtc = _winwsProcess.StartTime.ToUniversalTime();
                 }
+                catch { }
+                _winwsProcess.WaitForExit(250);
+                if (!_winwsProcess.HasExited)
+                    break;
 
-                _activePresetName = resolvedName;
-                _activeYoutubeWsMode = effectiveWsMode;
-                LoggerService.Success("Встроенный DPI-движок (YouTube + Discord + голос UDP) запущен: " + resolvedName);
+                int exitCode = _winwsProcess.ExitCode;
+                try { _winwsProcess.Dispose(); } catch { }
+                _winwsProcess = null;
+                _ownedWinwsPid = 0;
+                // 0xC0000142 (-1073741502) = cygwin DLL init failure after a too-fast restart: retry after a pause
+                bool transient = exitCode == -1073741502;
+                if (attempt < maxAttempts && transient)
+                {
+                    LoggerService.Info(string.Format("winws2 не успел перезапуститься (код {0}), повтор {1}/{2}...", exitCode, attempt + 1, maxAttempts));
+                    StopProcessOnly();
+                    Thread.Sleep(400);
+                    continue;
+                }
+                LoggerService.Warn(string.Format("winws2.exe завершился сразу после запуска (код {0}) для стратегии: {1}", exitCode, resolvedName));
+                throw new InvalidOperationException("DPI-движок завершился сразу после запуска (код " + exitCode + ").");
             }
+
+            _activePresetName = resolvedName;
+            _activeYoutubeWsMode = effectiveWsMode;
+            LoggerService.Success("Встроенный DPI-движок (YouTube + Discord + голос UDP) запущен: " + resolvedName);
         }
 
         private static void StopProcessOnly()
@@ -792,21 +985,51 @@ namespace ApexConnect.Services
                     {
                         try { _winwsProcess.Dispose(); } catch { }
                         _winwsProcess = null;
+                        _ownedWinwsPid = 0;
                     }
                 }
             }
-            catch { _winwsProcess = null; }
+            catch { _winwsProcess = null; _ownedWinwsPid = 0; }
 
-            NetworkFixerService.KillProcessesByName("winws2", "winws");
+            // Stop any lingering winws2/winws process specifically owned by our EngineRoot\bin directory
+            foreach (string name in new[] { "winws2", "winws" })
+            {
+                Process[] procs = null;
+                try
+                {
+                    procs = Process.GetProcessesByName(name);
+                    foreach (Process p in procs)
+                    {
+                        try
+                        {
+                            if (IsOurWinwsProcess(p) && !p.HasExited)
+                            {
+                                p.Kill();
+                                p.WaitForExit(1500);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (procs != null)
+                        foreach (Process p in procs) { try { p.Dispose(); } catch { } }
+                }
+            }
         }
 
-        public static void Stop()
+        public static void Stop(bool stopExternalWinDivertConflicts = false)
         {
             lock (StartLock)
             {
-                _lastProbeScore = null;
+                Interlocked.Increment(ref _engineGeneration);
+                lock (ProbeScoreLock) { _lastProbeScore = null; }
+                _activePresetName = null;
+                _activeYoutubeWsMode = null;
                 StopProcessOnly();
-                if (NetworkFixerService.IsAdministrator())
+                if (stopExternalWinDivertConflicts && NetworkFixerService.IsAdministrator())
                 {
                     NetworkFixerService.StopAllWinDivertConflicts();
                 }
@@ -832,6 +1055,7 @@ namespace ApexConnect.Services
 
         public static async Task<DpiProbeScore> ProbeDiscordAndYouTubeDirectAsync(CancellationToken ct)
         {
+            long probeGen = Interlocked.Read(ref _engineGeneration);
             var score = new DpiProbeScore { CheckedAtUtc = DateTime.UtcNow };
             Task<int> tDiscordApi = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://discord.com/api/v10/gateway", ct);
             Task<int> tDiscordGw = ProbeSingleUrlTimedAsync(DirectProbeHttp, "https://gateway.discord.gg/", ct);
@@ -861,7 +1085,11 @@ namespace ApexConnect.Services
             else if (score.YtApiOk)
                 score.YouTubeLatencyMs = Math.Max(1, tYtApi.Result);
 
-            _lastProbeScore = score;
+            lock (ProbeScoreLock)
+            {
+                if (Interlocked.Read(ref _engineGeneration) == probeGen && IsRunning())
+                    _lastProbeScore = score;
+            }
             return score;
         }
 
@@ -1128,6 +1356,7 @@ namespace ApexConnect.Services
                 if (sc.AllOk)
                 {
                     result.FoundFull = true;
+                    result.AppliedSuccessfully = true;
                     result.SelectedPreset = preset;
                     result.SelectedYoutubeWsMode = _youtubeWsMode;
                     result.BestScore = sc;
@@ -1141,6 +1370,7 @@ namespace ApexConnect.Services
                     if (wsBest != null && wsBest.AllOk)
                     {
                         result.FoundFull = true;
+                        result.AppliedSuccessfully = true;
                         result.SelectedPreset = preset;
                         result.SelectedYoutubeWsMode = _youtubeWsMode;
                         result.BestScore = wsBest;
@@ -1187,6 +1417,7 @@ namespace ApexConnect.Services
                             if (hScore.AllOk)
                             {
                                 result.FoundFull = true;
+                                result.AppliedSuccessfully = true;
                                 result.SelectedPreset = hybridName;
                                 result.SelectedYoutubeWsMode = _youtubeWsMode;
                                 result.BestScore = hScore;
@@ -1198,6 +1429,7 @@ namespace ApexConnect.Services
                                 if (hWs != null && hWs.AllOk)
                                 {
                                     result.FoundFull = true;
+                                    result.AppliedSuccessfully = true;
                                     result.SelectedPreset = hybridName;
                                     result.SelectedYoutubeWsMode = _youtubeWsMode;
                                     result.BestScore = hWs;
@@ -1215,12 +1447,13 @@ namespace ApexConnect.Services
             }
 
             // Final pass: if Discord worked on bestPreset but YouTube didn't, cycle all YouTube WS modes on bestPreset
-            if (!ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()) && bestScore.AllDiscordOk && !bestScore.YouTubeOk)
+            if (!ct.IsCancellationRequested && !_shuttingDown && !(stopIfApexRunning && IsApexRunning()) && bestScore.AllDiscordOk && !bestScore.YouTubeOk)
             {
                 DpiProbeScore finalWs = await TryAlternativeYoutubeWsModesAsync(bestPreset, initialWsMode, onAttemptPreset, ct, stopIfApexRunning).ConfigureAwait(false);
                 if (finalWs != null && finalWs.AllOk)
                 {
                     result.FoundFull = true;
+                    result.AppliedSuccessfully = true;
                     result.SelectedPreset = bestPreset;
                     result.SelectedYoutubeWsMode = _youtubeWsMode;
                     result.BestScore = finalWs;
@@ -1228,11 +1461,12 @@ namespace ApexConnect.Services
                 }
             }
 
-            // Apply best partial strategy if any worked, otherwise restore caller's original preset (also on cancellation unless Apex is running)
+            // Never restart DPI during shutdown, cancellation, or while Apex is running
             string restoreTarget = (!ct.IsCancellationRequested && bestScore.Score > 0) ? bestPreset : currentPreset;
             string restoreWs = (!ct.IsCancellationRequested && bestScore.Score > 0) ? bestWsMode : initialWsMode;
             SetYoutubeWsMode(restoreWs);
-            if (!(stopIfApexRunning && IsApexRunning()))
+            bool applied = false;
+            if (!_shuttingDown && !ct.IsCancellationRequested && !(stopIfApexRunning && IsApexRunning()))
             {
                 bool needRestart = !string.IsNullOrWhiteSpace(restoreTarget) &&
                     (!IsRunning() ||
@@ -1240,11 +1474,25 @@ namespace ApexConnect.Services
                      !string.Equals(_activeYoutubeWsMode, restoreWs, StringComparison.OrdinalIgnoreCase));
                 if (needRestart)
                 {
-                    try { Start(restoreTarget); } catch { }
+                    try
+                    {
+                        Start(restoreTarget);
+                        applied = IsRunning();
+                    }
+                    catch (Exception rex)
+                    {
+                        LoggerService.Warn("Не удалось применить стратегию '" + restoreTarget + "': " + rex.Message);
+                        applied = false;
+                    }
+                }
+                else
+                {
+                    applied = IsRunning();
                 }
             }
 
             result.FoundFull = bestScore.AllOk;
+            result.AppliedSuccessfully = applied;
             result.SelectedPreset = restoreTarget;
             result.SelectedYoutubeWsMode = restoreWs;
             result.BestScore = bestScore;

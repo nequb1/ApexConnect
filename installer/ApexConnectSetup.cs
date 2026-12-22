@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,9 +23,9 @@ using WinForms = System.Windows.Forms;
 [assembly: AssemblyCompany("ApexConnect")]
 [assembly: AssemblyProduct("ApexConnect")]
 [assembly: AssemblyCopyright("Copyright © 2026 ApexConnect")]
-[assembly: AssemblyVersion("6.0.0.0")]
-[assembly: AssemblyFileVersion("6.0.0.0")]
-[assembly: AssemblyInformationalVersion("6.0.0")]
+[assembly: AssemblyVersion("6.0.1.0")]
+[assembly: AssemblyFileVersion("6.0.1.0")]
+[assembly: AssemblyInformationalVersion("6.0.1")]
 
 namespace ApexConnectInstaller
 {
@@ -194,7 +195,7 @@ namespace ApexConnectInstaller
     public class SetupWindow : Window
     {
         private const string AppName = "ApexConnect";
-        private const string AppVersion = "6.0.0";
+        private const string AppVersion = "6.0.1";
         private const string Publisher = "ApexConnect";
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
         private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -271,7 +272,7 @@ namespace ApexConnectInstaller
         private bool _optDesktopShortcut = true;
         private bool _optStartMenuShortcut = true;
         private bool _optAutoStart = true;
-        private bool _optDefenderExclusion = true;
+        private bool _optDefenderExclusion = false;
         private bool _optLaunchAfter = true;
         private bool _optRemoveUserData = false;
         private string _customPathMachine = @"C:\Program Files\ApexConnect";
@@ -887,7 +888,21 @@ namespace ApexConnectInstaller
 
                 _btnOpenFolder = CreateActionButton("Открыть папку установки", false, () =>
                 {
-                    try { Process.Start("explorer.exe", GetTargetInstallDir()); } catch { }
+                    try
+                    {
+                        string dir = GetTargetInstallDir();
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                        {
+                            string explorerExe = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+                            using (Process p = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = explorerExe,
+                                Arguments = "\"" + dir + "\"",
+                                UseShellExecute = false
+                            })) { }
+                        }
+                    }
+                    catch { }
                 });
                 _btnOpenFolder.HorizontalAlignment = HorizontalAlignment.Left;
                 _btnOpenFolder.Margin = new Thickness(0, 10, 0, 0);
@@ -1324,6 +1339,28 @@ namespace ApexConnectInstaller
             return args;
         }
 
+        private static string NormalizeDirWithTrailingSep(string dir)
+        {
+            string full = System.IO.Path.GetFullPath(dir);
+            return full.EndsWith("\\", StringComparison.Ordinal) ? full : full + "\\";
+        }
+
+        private static bool IsPathInsideDirectory(string candidateDir, string baseDir)
+        {
+            if (string.IsNullOrWhiteSpace(candidateDir) || string.IsNullOrWhiteSpace(baseDir))
+                return false;
+            try
+            {
+                string cand = NormalizeDirWithTrailingSep(candidateDir);
+                string root = NormalizeDirWithTrailingSep(baseDir);
+                return cand.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool ValidateInstallPath(string dir, out string error)
         {
             error = null;
@@ -1332,9 +1369,42 @@ namespace ApexConnectInstaller
                 error = "Укажите папку установки.";
                 return false;
             }
-            if (dir.IndexOfAny(System.IO.Path.GetInvalidPathChars()) >= 0 || !System.IO.Path.IsPathRooted(dir))
+            string trimmed = dir.Trim();
+            if (trimmed.IndexOfAny(System.IO.Path.GetInvalidPathChars()) >= 0 ||
+                trimmed.StartsWith("\\\\", StringComparison.Ordinal) ||
+                trimmed.Length < 3 || trimmed[1] != ':' || (trimmed[2] != '\\' && trimmed[2] != '/'))
             {
-                error = "Укажите полный корректный путь (например, C:\\Program Files\\ApexConnect).";
+                error = "Укажите полный локальный путь (например, C:\\Program Files\\ApexConnect).";
+                return false;
+            }
+            try
+            {
+                string full = System.IO.Path.GetFullPath(trimmed);
+                string root = System.IO.Path.GetPathRoot(full);
+                if (string.Equals(full.TrimEnd('\\'), (root ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "Нельзя устанавливать в корень диска. Укажите подпапку (например, C:\\ApexConnect).";
+                    return false;
+                }
+                string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (IsPathInsideDirectory(full, win))
+                {
+                    error = "Нельзя устанавливать в системную папку Windows.";
+                    return false;
+                }
+                if (Directory.Exists(full))
+                {
+                    var di = new DirectoryInfo(full);
+                    if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        error = "Папка установки не может быть символической ссылкой или точкой соединения.";
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                error = "Укажите корректный путь установки.";
                 return false;
             }
             return true;
@@ -1365,12 +1435,68 @@ namespace ApexConnectInstaller
         private static bool IsProtectedDirectory(string dir)
         {
             if (string.IsNullOrWhiteSpace(dir)) return false;
+            if (dir.Length < 3 || dir[1] != ':' || (dir[2] != '\\' && dir[2] != '/')) return false;
             string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
             string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            return (!string.IsNullOrEmpty(pf) && dir.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
-                   (!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
-                   (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
+            return IsPathInsideDirectory(dir, pf) ||
+                   IsPathInsideDirectory(dir, pf86) ||
+                   IsPathInsideDirectory(dir, win);
+        }
+
+        private static bool IsDirectoryAdminProtected(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath))
+                return false;
+            try
+            {
+                string full = System.IO.Path.GetFullPath(dirPath);
+                if (!IsProtectedDirectory(full))
+                    return false;
+
+                DirectoryInfo cur = new DirectoryInfo(full);
+                while (cur != null)
+                {
+                    if ((cur.Attributes & FileAttributes.ReparsePoint) != 0)
+                        return false;
+                    cur = cur.Parent;
+                }
+
+                var acl = Directory.GetAccessControl(full);
+                var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                var nonAdminSids = new[]
+                {
+                    new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                    new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+                    new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null)
+                };
+                const FileSystemRights unsafeRights =
+                    FileSystemRights.WriteData |
+                    FileSystemRights.AppendData |
+                    FileSystemRights.WriteExtendedAttributes |
+                    FileSystemRights.WriteAttributes |
+                    FileSystemRights.DeleteSubdirectoriesAndFiles |
+                    FileSystemRights.Delete |
+                    FileSystemRights.ChangePermissions |
+                    FileSystemRights.TakeOwnership;
+
+                foreach (FileSystemAccessRule rule in rules)
+                {
+                    if (rule.AccessControlType != AccessControlType.Allow) continue;
+                    var sid = rule.IdentityReference as SecurityIdentifier;
+                    if (sid == null) continue;
+                    foreach (var badSid in nonAdminSids)
+                    {
+                        if (sid.Equals(badSid) && (rule.FileSystemRights & unsafeRights) != 0)
+                            return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private bool RequiresElevationForDir(string dir)
@@ -1380,8 +1506,112 @@ namespace ApexConnectInstaller
 
         private string GetTargetInstallDir()
         {
-            string val = _installAllUsers ? _customPathMachine : _customPathUser;
-            return (val ?? "").Trim().TrimEnd('\\');
+            string val = (_installAllUsers ? _customPathMachine : _customPathUser) ?? "";
+            val = val.Trim();
+            if (val.Length > 3)
+                val = val.TrimEnd('\\');
+            return val;
+        }
+
+        private static void ReplaceAppFilesTransactionally(string targetDir, bool copyUninstallExe)
+        {
+            string targetExe = System.IO.Path.Combine(targetDir, "ApexConnect.exe");
+            string targetCfg = System.IO.Path.Combine(targetDir, "ApexConnect.exe.config");
+            string targetUninst = System.IO.Path.Combine(targetDir, "Uninstall.exe");
+
+            string runId = Guid.NewGuid().ToString("N");
+            string tmpExe = targetExe + "." + runId + ".tmp";
+            string tmpCfg = targetCfg + "." + runId + ".tmp";
+            string tmpUninst = targetUninst + "." + runId + ".tmp";
+            string bakExe = targetExe + "." + runId + ".bak";
+            string bakCfg = targetCfg + "." + runId + ".bak";
+            string bakUninst = targetUninst + "." + runId + ".bak";
+
+            bool hadExe = File.Exists(targetExe);
+            bool hadCfg = File.Exists(targetCfg);
+            bool hadUninst = File.Exists(targetUninst);
+            string selfPath = System.IO.Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+            bool updateUninst = (copyUninstallExe || hadUninst) &&
+                                !string.Equals(selfPath, System.IO.Path.GetFullPath(targetUninst), StringComparison.OrdinalIgnoreCase);
+
+            bool exeCommitted = false;
+            bool cfgCommitted = false;
+            bool uninstCommitted = false;
+
+            try
+            {
+                // Stage all files completely before mutating live installation
+                ExtractResourceToFile("ApexConnect.exe", tmpExe);
+                ExtractResourceToFile("ApexConnect.exe.config", tmpCfg);
+                if (updateUninst)
+                    File.Copy(selfPath, tmpUninst, true);
+
+                if (hadExe)
+                    File.Replace(tmpExe, targetExe, bakExe, false);
+                else
+                    File.Move(tmpExe, targetExe);
+                exeCommitted = true;
+
+                if (hadCfg)
+                    File.Replace(tmpCfg, targetCfg, bakCfg, false);
+                else
+                    File.Move(tmpCfg, targetCfg);
+                cfgCommitted = true;
+
+                if (updateUninst)
+                {
+                    if (hadUninst)
+                        File.Replace(tmpUninst, targetUninst, bakUninst, false);
+                    else
+                        File.Move(tmpUninst, targetUninst);
+                    uninstCommitted = true;
+                }
+
+                try { if (File.Exists(bakExe)) File.Delete(bakExe); } catch { }
+                try { if (File.Exists(bakCfg)) File.Delete(bakCfg); } catch { }
+                try { if (File.Exists(bakUninst)) File.Delete(bakUninst); } catch { }
+            }
+            catch
+            {
+                // Full transactional rollback of EXE, config, and Uninstall.exe
+                if (uninstCommitted)
+                {
+                    try
+                    {
+                        if (hadUninst && File.Exists(bakUninst))
+                            File.Replace(bakUninst, targetUninst, null, true);
+                        else if (!hadUninst && File.Exists(targetUninst))
+                            File.Delete(targetUninst);
+                    }
+                    catch { }
+                }
+                if (cfgCommitted)
+                {
+                    try
+                    {
+                        if (hadCfg && File.Exists(bakCfg))
+                            File.Replace(bakCfg, targetCfg, null, true);
+                        else if (!hadCfg && File.Exists(targetCfg))
+                            File.Delete(targetCfg);
+                    }
+                    catch { }
+                }
+                if (exeCommitted)
+                {
+                    try
+                    {
+                        if (hadExe && File.Exists(bakExe))
+                            File.Replace(bakExe, targetExe, null, true);
+                        else if (!hadExe && File.Exists(targetExe))
+                            File.Delete(targetExe);
+                    }
+                    catch { }
+                }
+                try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
+                try { if (File.Exists(tmpUninst)) File.Delete(tmpUninst); } catch { }
+                throw;
+            }
         }
 
         private void SetProgress(int pct, string status, string logLine)
@@ -1412,7 +1642,7 @@ namespace ApexConnectInstaller
                 await Task.Run(() =>
                 {
                     SetProgress(10, "Остановка запущенных процессов...", "→ Проверка активных процессов ApexConnect / winws...");
-                    StopRunningProcesses();
+                    StopRunningProcesses(targetDir);
                     Thread.Sleep(250);
 
                     SetProgress(30, "Подготовка папки установки...", "→ Создание каталога: " + targetDir);
@@ -1421,15 +1651,9 @@ namespace ApexConnectInstaller
 
                     SetProgress(50, "Распаковка файлов программы...", "→ Извлечение ApexConnect.exe и ApexConnect.exe.config...");
                     string targetExe = System.IO.Path.Combine(targetDir, "ApexConnect.exe");
-                    string targetCfg = System.IO.Path.Combine(targetDir, "ApexConnect.exe.config");
                     string targetUninst = System.IO.Path.Combine(targetDir, "Uninstall.exe");
 
-                    ExtractResourceToFile("ApexConnect.exe", targetExe);
-                    ExtractResourceToFile("ApexConnect.exe.config", targetCfg);
-
-                    string selfPath = Assembly.GetExecutingAssembly().Location;
-                    if (!string.Equals(selfPath, targetUninst, StringComparison.OrdinalIgnoreCase))
-                        File.Copy(selfPath, targetUninst, true);
+                    ReplaceAppFilesTransactionally(targetDir, true);
                     SetProgress(65, "Файлы распакованы.", "✓ Скопированы ApexConnect.exe, .config и Uninstall.exe");
 
                     SetProgress(75, "Настройка прав администратора...", "→ Запись флага RUNASADMIN...");
@@ -1469,8 +1693,9 @@ namespace ApexConnectInstaller
                     ConfigureAutostart(targetExe, _optAutoStart);
                     if (_optDefenderExclusion && IsAdministrator())
                     {
-                        TryAddDefenderExclusions(targetDir);
-                        SetProgress(99, "Исключения Защитника Windows...", "✓ Папки ApexConnect добавлены в исключения Защитника Windows");
+                        bool defOk = TryAddDefenderExclusions(targetDir);
+                        SetProgress(99, "Исключения Защитника Windows...",
+                            defOk ? "✓ Каталог движка добавлен в исключения Защитника Windows" : "• Не удалось добавить исключения Защитника Windows (можно настроить вручную)");
                     }
                     SetProgress(100, "Установка завершена!", "✓ Готово к работе!");
                 });
@@ -1499,7 +1724,7 @@ namespace ApexConnectInstaller
                 await Task.Run(() =>
                 {
                     SetProgress(15, "Остановка процессов и драйвера...", "→ Завершение ApexConnect.exe, winws2.exe и WinDivert...");
-                    StopRunningProcesses();
+                    StopRunningProcesses(dir);
                     StopWinDivertServices();
                     Thread.Sleep(300);
 
@@ -1507,15 +1732,21 @@ namespace ApexConnectInstaller
                     string cfgPath = System.IO.Path.Combine(dir, "ApexConnect.exe.config");
 
                     SetProgress(35, "Очистка автозапуска, PAC и политик...", "→ Удаление RUNASADMIN, PAC, политик браузера и автозапуска...");
-                    ApplyRunAsAdminFlag(exePath, false, true);
+                    ApplyRunAsAdminFlag(exePath, false, _uninstallMachineScope);
                     ConfigureAutostart(exePath, false);
                     CleanupSystemPacAndBrowserPolicies();
 
                     SetProgress(55, "Удаление ярлыков...", "→ Очистка Рабочего стола и меню «Пуск»...");
-                    DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"));
-                    DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppName + ".lnk"));
-                    DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName));
-                    DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), AppName));
+                    if (_uninstallMachineScope)
+                    {
+                        DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppName + ".lnk"));
+                        DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), AppName));
+                    }
+                    else
+                    {
+                        DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"));
+                        DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName));
+                    }
 
                     SetProgress(75, "Удаление файлов программы...", "→ Удаление ApexConnect.exe и конфигурации...");
                     DeleteIfExists(exePath);
@@ -1529,8 +1760,9 @@ namespace ApexConnectInstaller
                     }
 
                     SetProgress(92, "Удаление записи Uninstall...", "→ Очистка реестра Uninstall...");
-                    try { Registry.CurrentUser.DeleteSubKeyTree(UninstallSubKey, false); } catch { }
-                    try { Registry.LocalMachine.DeleteSubKeyTree(UninstallSubKey, false); } catch { }
+                    DeleteMatchingUninstallKey(Registry.CurrentUser, dir);
+                    if (_uninstallMachineScope && IsAdministrator())
+                        DeleteMatchingUninstallKey(Registry.LocalMachine, dir);
 
                     ScheduleSelfDelete(dir);
                     SetProgress(100, "Удаление завершено!", "✓ Программа полностью удалена");
@@ -1550,82 +1782,96 @@ namespace ApexConnectInstaller
             }
         }
 
+        private static void DeleteMatchingUninstallKey(RegistryKey hive, string targetDir)
+        {
+            try
+            {
+                using (var key = hive.OpenSubKey(UninstallSubKey, false))
+                {
+                    if (key == null) return;
+                    string loc = key.GetValue("InstallLocation") as string;
+                    if (!string.IsNullOrEmpty(loc) &&
+                        !string.Equals(NormalizeDirWithTrailingSep(loc), NormalizeDirWithTrailingSep(targetDir), StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                hive.DeleteSubKeyTree(UninstallSubKey, false);
+            }
+            catch { }
+        }
+
+        private static bool IsRegisteredInstallDir(string fullDir, bool machineOnly)
+        {
+            RegistryKey[] hives = machineOnly
+                ? new[] { Registry.LocalMachine }
+                : new[] { Registry.LocalMachine, Registry.CurrentUser };
+            foreach (RegistryKey hive in hives)
+            {
+                try
+                {
+                    using (var key = hive.OpenSubKey(UninstallSubKey, false))
+                    {
+                        string loc = key != null ? key.GetValue("InstallLocation") as string : null;
+                        if (!string.IsNullOrWhiteSpace(loc) &&
+                            string.Equals(NormalizeDirWithTrailingSep(loc), NormalizeDirWithTrailingSep(fullDir), StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
         internal static void RunSilentUpdate(string targetDir)
         {
             try
             {
-                if (IsProtectedDirectory(targetDir) && !IsAdministrator())
+                string pathErr;
+                if (!ValidateInstallPath(targetDir, out pathErr))
+                    throw new InvalidOperationException("Недопустимый каталог обновления: " + pathErr);
+
+                string fullTargetDir = System.IO.Path.GetFullPath(targetDir.Trim());
+                string targetExe = System.IO.Path.Combine(fullTargetDir, "ApexConnect.exe");
+                if (!Directory.Exists(fullTargetDir) || !File.Exists(targetExe))
+                    throw new InvalidOperationException("В указанном каталоге не найдена существующая установка ApexConnect.");
+
+                if (IsProtectedDirectory(fullTargetDir))
                 {
-                    using (Process p = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = Assembly.GetExecutingAssembly().Location,
-                        Arguments = string.Format("--silent-update --dir=\"{0}\"", targetDir),
-                        UseShellExecute = true,
-                        Verb = "runas"
-                    })) { }
-                    return;
+                    if (!IsAdministrator())
+                        throw new InvalidOperationException("Для обновления в защищённой папке требуются права администратора.");
+                    if (!IsDirectoryAdminProtected(fullTargetDir))
+                        throw new InvalidOperationException("Права доступа папки установки не соответствуют требованиям безопасности.");
+                    if (!IsRegisteredInstallDir(fullTargetDir, true))
+                        throw new InvalidOperationException("Каталог обновления не совпадает с зарегистрированной установкой ApexConnect.");
+                }
+                else
+                {
+                    if (!IsRegisteredInstallDir(fullTargetDir, false))
+                        throw new InvalidOperationException("Каталог обновления не совпадает с зарегистрированной установкой ApexConnect.");
+                    if (IsAdministrator())
+                        throw new InvalidOperationException("Повышенное тихое обновление запрещено для пользовательского каталога.");
                 }
 
-                // Give the old ApexConnect instance a moment to exit gracefully before force-killing
+                // Give the old ApexConnect instance in targetDir a moment to exit gracefully before force-killing
                 for (int i = 0; i < 12; i++)
                 {
-                    var procs = Process.GetProcessesByName("ApexConnect");
-                    bool any = procs.Length > 0;
-                    foreach (var p in procs) { try { p.Dispose(); } catch { } }
-                    if (!any) break;
+                    if (!HasRunningApexInDir(fullTargetDir))
+                        break;
                     Thread.Sleep(250);
                 }
 
-                StopRunningProcesses();
+                StopRunningProcesses(fullTargetDir);
                 Thread.Sleep(200);
 
-                if (!Directory.Exists(targetDir))
-                    Directory.CreateDirectory(targetDir);
+                ReplaceAppFilesTransactionally(fullTargetDir, false);
 
-                string targetExe = System.IO.Path.Combine(targetDir, "ApexConnect.exe");
-                string targetCfg = System.IO.Path.Combine(targetDir, "ApexConnect.exe.config");
-                string targetUninst = System.IO.Path.Combine(targetDir, "Uninstall.exe");
-                string tmpExe = targetExe + ".update.tmp";
-                string bakExe = targetExe + ".update.bak";
-                string tmpCfg = targetCfg + ".update.tmp";
-
-                ExtractResourceToFile("ApexConnect.exe", tmpExe);
-                ExtractResourceToFile("ApexConnect.exe.config", tmpCfg);
-                try
-                {
-                    if (File.Exists(targetExe))
-                        File.Replace(tmpExe, targetExe, bakExe, true);
-                    else
-                        File.Move(tmpExe, targetExe);
-
-                    if (File.Exists(targetCfg))
-                        File.Replace(tmpCfg, targetCfg, null, true);
-                    else
-                        File.Move(tmpCfg, targetCfg);
-
-                    try { if (File.Exists(bakExe)) File.Delete(bakExe); } catch { }
-                }
-                catch
-                {
-                    try { if (File.Exists(bakExe) && !File.Exists(targetExe)) File.Move(bakExe, targetExe); } catch { }
-                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
-                    try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
-                    throw;
-                }
-                string selfPath = Assembly.GetExecutingAssembly().Location;
-                if (!string.Equals(selfPath, targetUninst, StringComparison.OrdinalIgnoreCase) && File.Exists(targetUninst))
-                {
-                    try { File.Copy(selfPath, targetUninst, true); } catch { }
-                }
-
-                UpdateUninstallDisplayVersion(targetDir);
+                UpdateUninstallDisplayVersion(fullTargetDir);
 
                 if (File.Exists(targetExe))
                 {
                     using (Process p = Process.Start(new ProcessStartInfo
                     {
                         FileName = targetExe,
-                        WorkingDirectory = targetDir,
+                        WorkingDirectory = fullTargetDir,
                         UseShellExecute = true
                     })) { }
                 }
@@ -1634,6 +1880,31 @@ namespace ApexConnectInstaller
             {
                 MessageBox.Show("Не удалось автоматически обновить ApexConnect:\n" + ex.Message, AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
+        }
+
+        private static bool HasRunningApexInDir(string targetDir)
+        {
+            Process[] procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName("ApexConnect");
+                foreach (var p in procs)
+                {
+                    try
+                    {
+                        string path = p.MainModule != null ? p.MainModule.FileName : null;
+                        if (!string.IsNullOrEmpty(path) && IsPathInsideDirectory(System.IO.Path.GetDirectoryName(path), targetDir))
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (procs != null) foreach (var p in procs) { try { p.Dispose(); } catch { } }
+            }
+            return false;
         }
 
         private static void UpdateUninstallDisplayVersion(string installDir)
@@ -1646,8 +1917,8 @@ namespace ApexConnectInstaller
                     {
                         if (key == null) continue;
                         string loc = key.GetValue("InstallLocation") as string;
-                        if (string.IsNullOrEmpty(loc) ||
-                            string.Equals(loc.TrimEnd('\\'), (installDir ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                        if (!string.IsNullOrEmpty(loc) &&
+                            string.Equals(NormalizeDirWithTrailingSep(loc), NormalizeDirWithTrailingSep(installDir), StringComparison.OrdinalIgnoreCase))
                         {
                             key.SetValue("DisplayVersion", AppVersion, RegistryValueKind.String);
                         }
@@ -1657,10 +1928,14 @@ namespace ApexConnectInstaller
             }
         }
 
-        private static void StopRunningProcesses()
+        private static void StopRunningProcesses(string targetDir = null)
         {
             int selfPid = 0;
             try { using (var cur = Process.GetCurrentProcess()) { selfPid = cur.Id; } } catch { }
+            string engineBinDir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                AppName, "engine", "bin");
+
             foreach (string name in new[] { "ApexConnect", "winws2", "winws" })
             {
                 Process[] procs = null;
@@ -1671,7 +1946,23 @@ namespace ApexConnectInstaller
                     {
                         try
                         {
-                            if (p.Id != selfPid && !p.HasExited)
+                            if (p.Id == selfPid || p.HasExited) continue;
+                            string procFile = p.MainModule != null ? p.MainModule.FileName : null;
+                            if (string.IsNullOrEmpty(procFile)) continue;
+                            string procDir = System.IO.Path.GetDirectoryName(procFile) ?? "";
+
+                            bool owned = false;
+                            if (string.Equals(name, "ApexConnect", StringComparison.OrdinalIgnoreCase))
+                            {
+                                owned = !string.IsNullOrEmpty(targetDir) && IsPathInsideDirectory(procDir, targetDir);
+                            }
+                            else
+                            {
+                                owned = IsPathInsideDirectory(procDir, engineBinDir) ||
+                                        (!string.IsNullOrEmpty(targetDir) && IsPathInsideDirectory(procDir, targetDir));
+                            }
+
+                            if (owned)
                             {
                                 p.Kill();
                                 p.WaitForExit(3000);
@@ -1737,20 +2028,25 @@ namespace ApexConnectInstaller
 
         private static void StopWinDivertServices()
         {
-            string[] names = { "WinDivert", "WinDivert1.4", "WinDivert64", "zapret" };
+            string scExe = System.IO.Path.Combine(Environment.SystemDirectory, "sc.exe");
+            string[] names = { "WinDivert", "WinDivert1.4", "WinDivert64" };
             foreach (string name in names)
             {
                 try
                 {
                     using (var p = Process.Start(new ProcessStartInfo
                     {
-                        FileName = "sc.exe",
+                        FileName = scExe,
                         Arguments = string.Format("stop \"{0}\"", name),
+                        WorkingDirectory = Environment.SystemDirectory,
                         UseShellExecute = false,
                         CreateNoWindow = true
                     }))
                     {
-                        if (p != null) p.WaitForExit(2000);
+                        if (p != null && !p.WaitForExit(2000))
+                        {
+                            try { p.Kill(); } catch { }
+                        }
                     }
                 }
                 catch { }
@@ -1850,24 +2146,32 @@ namespace ApexConnectInstaller
         {
             const string taskName = "ApexConnect_AutoStart";
             const string runRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+            string schtasksExe = System.IO.Path.Combine(Environment.SystemDirectory, "schtasks.exe");
             try
             {
+                string fullExe = System.IO.Path.GetFullPath(exePath);
+                string exeDir = System.IO.Path.GetDirectoryName(fullExe) ?? "";
                 if (enable)
                 {
                     bool taskCreated = false;
-                    if (IsAdministrator())
+                    if (IsAdministrator() && IsDirectoryAdminProtected(exeDir))
                     {
                         try
                         {
                             using (var p = Process.Start(new ProcessStartInfo
                             {
-                                FileName = "schtasks.exe",
-                                Arguments = string.Format("/Create /TN \"{0}\" /TR \"\\\"{1}\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F", taskName, exePath),
+                                FileName = schtasksExe,
+                                Arguments = string.Format("/Create /TN \"{0}\" /TR \"\\\"{1}\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F", taskName, fullExe),
+                                WorkingDirectory = Environment.SystemDirectory,
                                 UseShellExecute = false,
                                 CreateNoWindow = true
                             }))
                             {
-                                if (p != null) { p.WaitForExit(3000); taskCreated = p.HasExited && p.ExitCode == 0; }
+                                if (p != null)
+                                {
+                                    if (!p.WaitForExit(3000)) { try { p.Kill(); p.WaitForExit(1000); } catch { } }
+                                    taskCreated = p.HasExited && p.ExitCode == 0;
+                                }
                             }
                         }
                         catch { }
@@ -1879,81 +2183,128 @@ namespace ApexConnectInstaller
                             if (taskCreated)
                                 runKey.DeleteValue(AppName, false);
                             else
-                                runKey.SetValue(AppName, string.Format("\"{0}\" --minimized", exePath), RegistryValueKind.String);
+                                runKey.SetValue(AppName, string.Format("\"{0}\" --minimized", fullExe), RegistryValueKind.String);
                         }
                     }
                 }
                 else
                 {
+                    bool taskMatches = false;
                     try
                     {
-                        using (var p = Process.Start(new ProcessStartInfo
+                        using (var q = Process.Start(new ProcessStartInfo
                         {
-                            FileName = "schtasks.exe",
-                            Arguments = string.Format("/Delete /TN \"{0}\" /F", taskName),
+                            FileName = schtasksExe,
+                            Arguments = string.Format("/Query /TN \"{0}\" /FO LIST /V", taskName),
+                            WorkingDirectory = Environment.SystemDirectory,
                             UseShellExecute = false,
-                            CreateNoWindow = true
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true
                         }))
                         {
-                            if (p != null) p.WaitForExit(2000);
+                            if (q != null)
+                            {
+                                string output = q.StandardOutput.ReadToEnd();
+                                if (!q.WaitForExit(2000)) { try { q.Kill(); } catch { } }
+                                taskMatches = q.HasExited && q.ExitCode == 0 &&
+                                              output.IndexOf(fullExe, StringComparison.OrdinalIgnoreCase) >= 0;
+                            }
                         }
                     }
                     catch { }
+
+                    if (taskMatches)
+                    {
+                        try
+                        {
+                            using (var p = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = schtasksExe,
+                                Arguments = string.Format("/Delete /TN \"{0}\" /F", taskName),
+                                WorkingDirectory = Environment.SystemDirectory,
+                                UseShellExecute = false,
+                                CreateNoWindow = true
+                            }))
+                            {
+                                if (p != null && !p.WaitForExit(2000)) { try { p.Kill(); } catch { } }
+                            }
+                        }
+                        catch { }
+                    }
                     using (RegistryKey runKey = Registry.CurrentUser.OpenSubKey(runRegPath, true))
                     {
-                        if (runKey != null) runKey.DeleteValue(AppName, false);
+                        if (runKey != null)
+                        {
+                            string existing = runKey.GetValue(AppName) as string;
+                            if (!string.IsNullOrEmpty(existing) && existing.IndexOf(fullExe, StringComparison.OrdinalIgnoreCase) >= 0)
+                                runKey.DeleteValue(AppName, false);
+                        }
                     }
                 }
             }
             catch { }
         }
 
-        private static void TryAddDefenderExclusions(string installDir)
+        private static bool TryAddDefenderExclusions(string installDir)
         {
             try
             {
-                string dataDir = System.IO.Path.Combine(
+                // Narrow opt-in exclusion strictly to engine\bin (winws2.exe / WinDivert64.sys), NEVER %LocalAppData%\ApexConnect root or update/
+                string engineBinDir = System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    AppName);
-                try { if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir); } catch { }
-                var cmds = new List<string>();
-                if (!string.IsNullOrWhiteSpace(installDir) && Directory.Exists(installDir))
-                    cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", installDir.Replace("'", "''")));
-                if (Directory.Exists(dataDir))
-                    cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", dataDir.Replace("'", "''")));
-                if (cmds.Count == 0) return;
+                    AppName, "engine", "bin");
+                try { if (!Directory.Exists(engineBinDir)) Directory.CreateDirectory(engineBinDir); } catch { }
+                var paths = new List<string>();
+                if (Directory.Exists(engineBinDir))
+                    paths.Add(System.IO.Path.GetFullPath(engineBinDir));
+                if (paths.Count == 0) return false;
 
-                using (var p = Process.Start(new ProcessStartInfo
+                string psExe = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                const string script = "foreach ($p in ($env:APEX_DEFENDER_PATHS -split '\\|')) { if ($p -and (Test-Path -LiteralPath $p)) { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } }";
+                var psi = new ProcessStartInfo
                 {
-                    FileName = "powershell.exe",
-                    Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -Command \"{0}\"", string.Join("; ", cmds)),
+                    FileName = psExe,
+                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script + "\"",
+                    WorkingDirectory = Environment.SystemDirectory,
                     UseShellExecute = false,
                     CreateNoWindow = true
-                }))
+                };
+                psi.EnvironmentVariables["APEX_DEFENDER_PATHS"] = string.Join("|", paths);
+
+                using (var p = Process.Start(psi))
                 {
-                    if (p != null) p.WaitForExit(8000);
+                    if (p == null) return false;
+                    if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0;
                 }
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void ScheduleSelfDelete(string dir)
         {
             try
             {
-                string selfExe = Assembly.GetExecutingAssembly().Location;
-                if (!selfExe.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
+                string selfExe = System.IO.Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+                string fullDir = System.IO.Path.GetFullPath(dir);
+                if (!IsPathInsideDirectory(System.IO.Path.GetDirectoryName(selfExe), fullDir))
                     return;
 
                 int pid = Process.GetCurrentProcess().Id;
-                // Wait until Uninstall.exe actually exits (user may read Finish screen) before deleting itself & folder
+                string safeSelf = selfExe.Replace("%", "%%");
+                string safeDir = fullDir.Replace("%", "%%");
+                string cmdExe = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
                 string cmd = string.Format(
-                    "/c for /L %i in (1,1,120) do (tasklist /FI \"PID eq {0}\" 2>nul | find \"{0}\" >nul && ping 127.0.0.1 -n 2 >nul || (del /f /q \"{1}\" & rmdir \"{2}\" & exit))",
-                    pid, selfExe, dir);
+                    "/c for /L %i in (1,1,120) do (\"{0}\\tasklist.exe\" /FI \"PID eq {1}\" 2>nul | \"{0}\\find.exe\" \"{1}\" >nul && \"{0}\\ping.exe\" 127.0.0.1 -n 2 >nul || (del /f /q \"{2}\" & rmdir \"{3}\" & exit))",
+                    Environment.SystemDirectory.Replace("%", "%%"), pid, safeSelf, safeDir);
                 using (Process p = Process.Start(new ProcessStartInfo
                 {
-                    FileName = "cmd.exe",
+                    FileName = cmdExe,
                     Arguments = cmd,
+                    WorkingDirectory = Environment.SystemDirectory,
                     WindowStyle = ProcessWindowStyle.Hidden,
                     CreateNoWindow = true,
                     UseShellExecute = false

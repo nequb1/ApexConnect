@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 namespace ApexConnect.Services
 {
@@ -28,22 +29,53 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "6.0.0";
-        public const string DisplayVersion = "6.0.0";
+        public const string CurrentVersion = "6.0.1";
+        public const string DisplayVersion = "6.0.1";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
+        private const long MaxUpdateDownloadBytes = 64L * 1024 * 1024;
+        private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";
+
+        private static readonly SemaphoreSlim UpdateLock = new SemaphoreSlim(1, 1);
 
         private static readonly Dictionary<string, string> ExpectedSha256ByUrl =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly HttpClient Http = CreateClient(TimeSpan.FromSeconds(8));
 
-        private static HttpClient CreateClient(TimeSpan timeout)
+        private static HttpClient CreateClient(TimeSpan timeout, bool allowAutoRedirect = true)
         {
-            var handler = new HttpClientHandler { UseProxy = false };
+            var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = allowAutoRedirect };
             var client = new HttpClient(handler) { Timeout = timeout };
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "ApexConnect/" + CurrentVersion);
             client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/vnd.github+json");
             return client;
+        }
+
+        private static async Task<HttpResponseMessage> SendWithValidatedRedirectsAsync(HttpClient client, string initialUrl, CancellationToken ct)
+        {
+            string currentUrl = initialUrl;
+            for (int hop = 0; hop <= 5; hop++)
+            {
+                if (!IsAllowedGitHubDownloadUri(currentUrl))
+                    throw new InvalidOperationException("Редирект обновления ведёт на недоверенный источник.");
+                using (var req = new HttpRequestMessage(HttpMethod.Get, currentUrl))
+                {
+                    req.Headers.ConnectionClose = true;
+                    HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    int code = (int)resp.StatusCode;
+                    if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && resp.Headers.Location != null)
+                    {
+                        Uri nextUri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location
+                            : new Uri(new Uri(currentUrl), resp.Headers.Location);
+                        resp.Dispose();
+                        currentUrl = nextUri.AbsoluteUri;
+                        continue;
+                    }
+                    return resp;
+                }
+            }
+            throw new InvalidOperationException("Слишком много редиректов при загрузке обновления.");
         }
 
         public static async Task<UpdateCheckResult> CheckForUpdateAsync(string repoSlug, CancellationToken ct)
@@ -81,6 +113,8 @@ namespace ApexConnect.Services
 
                     if (root.ContainsKey("assets") && root["assets"] is ArrayList)
                     {
+                        string exeUrl = "";
+                        string exeSha = "";
                         string setupUrl = "";
                         string setupSha = "";
                         foreach (object item in (ArrayList)root["assets"])
@@ -95,25 +129,39 @@ namespace ApexConnect.Services
                                 : "";
                             if (string.Equals(name, "ApexConnect.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
                             {
-                                result.DownloadUrl = dl;
-                                result.ExpectedSha256 = sha256;
-                                result.IsInstallerAsset = false;
-                                if (!string.IsNullOrEmpty(sha256)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[dl] = sha256; }
-                                break;
+                                exeUrl = dl;
+                                exeSha = sha256;
                             }
-                            if (string.Equals(name, "ApexConnectSetup.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                            else if (string.Equals(name, "ApexConnectSetup.exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
                             {
                                 setupUrl = dl;
                                 setupSha = sha256;
                             }
                         }
 
-                        if (string.IsNullOrEmpty(result.DownloadUrl) && !string.IsNullOrEmpty(setupUrl))
+                        bool preferInstaller = IsRegisteredInstallation(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "") ||
+                                               IsProtectedInstallDir(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "");
+
+                        if (preferInstaller && !string.IsNullOrEmpty(setupUrl))
                         {
                             result.DownloadUrl = setupUrl;
                             result.ExpectedSha256 = setupSha;
                             result.IsInstallerAsset = true;
-                            if (!string.IsNullOrEmpty(setupSha)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[setupUrl] = setupSha; }
+                            if (IsValidSha256Hex(setupSha)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[setupUrl] = setupSha; }
+                        }
+                        else if (!string.IsNullOrEmpty(exeUrl))
+                        {
+                            result.DownloadUrl = exeUrl;
+                            result.ExpectedSha256 = exeSha;
+                            result.IsInstallerAsset = false;
+                            if (IsValidSha256Hex(exeSha)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[exeUrl] = exeSha; }
+                        }
+                        else if (!string.IsNullOrEmpty(setupUrl))
+                        {
+                            result.DownloadUrl = setupUrl;
+                            result.ExpectedSha256 = setupSha;
+                            result.IsInstallerAsset = true;
+                            if (IsValidSha256Hex(setupSha)) lock (ExpectedSha256ByUrl) { ExpectedSha256ByUrl[setupUrl] = setupSha; }
                         }
                     }
 
@@ -139,8 +187,7 @@ namespace ApexConnect.Services
         {
             if (string.IsNullOrWhiteSpace(downloadUrl))
                 throw new InvalidOperationException("Ссылка на обновление отсутствует.");
-            if (!downloadUrl.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase) &&
-                !downloadUrl.StartsWith("https://objects.githubusercontent.com/", StringComparison.OrdinalIgnoreCase))
+            if (!IsAllowedGitHubDownloadUri(downloadUrl))
                 throw new InvalidOperationException("Недопустимый источник обновления (разрешён только GitHub HTTPS).");
 
             if (string.IsNullOrWhiteSpace(expectedSha256))
@@ -150,38 +197,60 @@ namespace ApexConnect.Services
                     ExpectedSha256ByUrl.TryGetValue(downloadUrl, out expectedSha256);
                 }
             }
+            if (!IsValidSha256Hex(expectedSha256))
+                throw new InvalidOperationException("GitHub не предоставил корректную SHA-256 контрольную сумму для автообновления. Пожалуйста, обновите приложение вручную со страницы релизов GitHub.");
+            expectedSha256 = expectedSha256.Trim().ToLowerInvariant();
 
-            string updateDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "ApexConnect",
-                "update");
-            if (!Directory.Exists(updateDir))
-                Directory.CreateDirectory(updateDir);
+            if (!await UpdateLock.WaitAsync(0, ct).ConfigureAwait(false))
+                throw new InvalidOperationException("Обновление уже выполняется.");
 
-            string newExe = Path.Combine(updateDir, isInstallerAsset ? "ApexConnectSetup.exe" : "ApexConnect.exe.new");
-            Exception lastEx = null;
-            for (int attempt = 0; attempt < 3; attempt++)
+            string stagingDir = null;
+            bool handoffSucceeded = false;
+            try
             {
-                if (ct.IsCancellationRequested)
-                    throw new OperationCanceledException(ct);
+                string currentExe = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+                string exeDir = Path.GetDirectoryName(currentExe) ?? "";
+                bool isProtectedTarget = IsProtectedInstallDir(exeDir);
+                bool isAdmin = NetworkFixerService.IsAdministrator();
 
-                try
+                // Never elevate an executable staged in user-writable %LocalAppData%
+                if (isProtectedTarget && !isAdmin)
+                    throw new InvalidOperationException("Для автоматического обновления в защищённой папке требуются права администратора. Перезапустите ApexConnect от имени администратора или установите релиз вручную с GitHub.");
+
+                string updateBase = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ApexConnect",
+                    "update");
+                if (!Directory.Exists(updateBase))
+                    Directory.CreateDirectory(updateBase);
+
+                stagingDir = Path.Combine(updateBase, "stage_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(stagingDir);
+
+                string newExe = Path.Combine(stagingDir, isInstallerAsset ? "ApexConnectSetup.exe" : "ApexConnect.exe");
+                Exception lastEx = null;
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    if (File.Exists(newExe))
-                        File.Delete(newExe);
-                    if (onProgress != null && attempt > 0)
-                        onProgress(0);
+                    ct.ThrowIfCancellationRequested();
 
-                    using (var client = CreateClient(TimeSpan.FromSeconds(45)))
-                    using (var req = new HttpRequestMessage(HttpMethod.Get, downloadUrl))
+                    try
                     {
-                        req.Headers.ConnectionClose = true;
-                        using (var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                        if (File.Exists(newExe))
+                            File.Delete(newExe);
+                        if (onProgress != null && attempt > 0)
+                            onProgress(0);
+
+                        using (var client = CreateClient(TimeSpan.FromSeconds(45), false))
+                        using (var resp = await SendWithValidatedRedirectsAsync(client, downloadUrl, ct).ConfigureAwait(false))
                         {
                             resp.EnsureSuccessStatusCode();
+
                             long? total = resp.Content.Headers.ContentLength;
+                            if (total.HasValue && total.Value > MaxUpdateDownloadBytes)
+                                throw new InvalidOperationException("Размер файла обновления превышает допустимый лимит (64 МиБ).");
+
                             using (var src = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                            using (var dst = new FileStream(newExe, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                            using (var dst = new FileStream(newExe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                             {
                                 byte[] buf = new byte[65536];
                                 long readSum = 0;
@@ -190,8 +259,10 @@ namespace ApexConnect.Services
                                 {
                                     int n = await ReadChunkWithStallTimeoutAsync(src, buf, 8000, ct).ConfigureAwait(false);
                                     if (n <= 0) break;
-                                    await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
                                     readSum += n;
+                                    if (readSum > MaxUpdateDownloadBytes)
+                                        throw new InvalidOperationException("Размер файла обновления превышает допустимый лимит (64 МиБ).");
+                                    await dst.WriteAsync(buf, 0, n, ct).ConfigureAwait(false);
                                     if (total.HasValue && total.Value > 0 && onProgress != null)
                                     {
                                         int pct = (int)Math.Min(100, (readSum * 100) / total.Value);
@@ -204,114 +275,95 @@ namespace ApexConnect.Services
                                 }
                             }
                         }
+
+                        lastEx = null;
+                        break;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastEx = ex;
                     }
 
-                    lastEx = null;
-                    break;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastEx = ex;
+                    if (lastEx != null && attempt < 2)
+                    {
+                        await Task.Delay(400, ct).ConfigureAwait(false);
+                    }
                 }
 
-                if (lastEx != null && attempt < 2)
+                if (lastEx != null)
+                    throw lastEx;
+
+                var fi = new FileInfo(newExe);
+                if (!fi.Exists || fi.Length < 500 * 1024 || fi.Length > MaxUpdateDownloadBytes)
+                    throw new InvalidOperationException("Скачанный файл обновления повреждён.");
+
+                using (var fs = File.OpenRead(newExe))
                 {
-                    try { await Task.Delay(400, ct).ConfigureAwait(false); } catch { break; }
-                }
-            }
+                    if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z')
+                        throw new InvalidOperationException("Скачанный файл не является исполняемым PE-файлом.");
 
-            if (lastEx != null)
-                throw lastEx;
-
-            var fi = new FileInfo(newExe);
-            if (!fi.Exists || fi.Length < 500 * 1024)
-                throw new InvalidOperationException("Скачанный файл обновления повреждён.");
-
-            using (var fs = File.OpenRead(newExe))
-            {
-                if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z')
-                    throw new InvalidOperationException("Скачанный файл не является исполняемым PE-файлом.");
-
-                if (!string.IsNullOrWhiteSpace(expectedSha256))
-                {
                     fs.Position = 0;
                     using (var sha = SHA256.Create())
                     {
                         byte[] hash = sha.ComputeHash(fs);
                         string actualHex = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
-                        if (!string.Equals(actualHex, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                        if (!string.Equals(actualHex, expectedSha256, StringComparison.OrdinalIgnoreCase))
                             throw new InvalidOperationException("Контрольная сумма SHA-256 файла обновления не совпадает.");
                     }
                 }
-            }
 
-            string currentExe = Assembly.GetExecutingAssembly().Location;
-            if (isInstallerAsset)
-            {
-                string targetDir = Path.GetDirectoryName(currentExe) ?? "";
-                bool needsAdmin = !NetworkFixerService.IsAdministrator() && IsProtectedInstallDir(targetDir);
-                var psi = new ProcessStartInfo
+                if (isInstallerAsset)
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = newExe,
+                        Arguments = string.Format("--silent-update --dir=\"{0}\"", exeDir),
+                        WorkingDirectory = stagingDir,
+                        UseShellExecute = false
+                    };
+                    using (Process p = Process.Start(psi))
+                    {
+                        if (p == null)
+                            throw new InvalidOperationException("Не удалось запустить установщик обновления.");
+                    }
+                    handoffSucceeded = true;
+                    return;
+                }
+
+                if (isProtectedTarget)
+                    throw new InvalidOperationException("Для обновления установленной версии используйте ApexConnectSetup.exe со страницы релизов GitHub.");
+
+                int pid = Process.GetCurrentProcess().Id;
+                var helperPsi = new ProcessStartInfo
                 {
                     FileName = newExe,
-                    Arguments = string.Format("--silent-update --dir=\"{0}\"", targetDir),
-                    UseShellExecute = true
+                    Arguments = string.Format("--apply-portable-update --pid={0} --target=\"{1}\" --sha256={2}", pid, currentExe, expectedSha256),
+                    WorkingDirectory = stagingDir,
+                    UseShellExecute = false
                 };
-                if (needsAdmin)
-                    psi.Verb = "runas";
-                using (Process p = Process.Start(psi)) { }
-                return;
+                using (Process p = Process.Start(helperPsi))
+                {
+                    if (p == null)
+                        throw new InvalidOperationException("Не удалось запустить модуль обновления.");
+                }
+                handoffSucceeded = true;
             }
-
-            int pid = Process.GetCurrentProcess().Id;
-            string cmdPath = Path.Combine(updateDir, "apply_update.cmd");
-            string exeDir = Path.GetDirectoryName(currentExe) ?? "";
-            bool needsExeAdmin = !NetworkFixerService.IsAdministrator() && IsProtectedInstallDir(exeDir);
-
-            string safeNewExe = newExe.Replace("%", "%%");
-            string safeCurrentExe = currentExe.Replace("%", "%%");
-            string script = string.Format(
-                "@echo off\r\n" +
-                "chcp 65001 > nul\r\n" +
-                ":waitloop\r\n" +
-                "tasklist /FI \"PID eq {0}\" 2>nul | find \"{0}\" >nul\r\n" +
-                "if not errorlevel 1 (\r\n" +
-                "  ping 127.0.0.1 -n 2 > nul\r\n" +
-                "  goto waitloop\r\n" +
-                ")\r\n" +
-                "set RETRIES=0\r\n" +
-                ":copyloop\r\n" +
-                "copy /y \"{1}\" \"{2}\" > nul 2>&1\r\n" +
-                "if not errorlevel 1 (\r\n" +
-                "  del /f /q \"{1}\" > nul 2>&1\r\n" +
-                "  start \"\" \"{2}\"\r\n" +
-                "  goto cleanup\r\n" +
-                ")\r\n" +
-                "set /a RETRIES+=1\r\n" +
-                "if %RETRIES% LSS 6 (\r\n" +
-                "  ping 127.0.0.1 -n 2 > nul\r\n" +
-                "  goto copyloop\r\n" +
-                ")\r\n" +
-                ":cleanup\r\n" +
-                "del \"%~f0\"\r\n",
-                pid, safeNewExe, safeCurrentExe);
-
-            File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
-
-            var cmdPsi = new ProcessStartInfo
+            finally
             {
-                FileName = "cmd.exe",
-                Arguments = "/c \"" + cmdPath + "\"",
-                UseShellExecute = needsExeAdmin,
-                CreateNoWindow = !needsExeAdmin,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            if (needsExeAdmin)
-                cmdPsi.Verb = "runas";
-            using (Process p = Process.Start(cmdPsi)) { }
+                if (!handoffSucceeded && !string.IsNullOrEmpty(stagingDir))
+                {
+                    try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true); } catch { }
+                }
+                UpdateLock.Release();
+            }
         }
 
         private static async Task<int> ReadChunkWithStallTimeoutAsync(Stream src, byte[] buf, int stallMs, CancellationToken ct)
@@ -353,15 +405,104 @@ namespace ApexConnect.Services
                 Math.Max(0, v.Revision));
         }
 
-        private static bool IsProtectedInstallDir(string dir)
+        internal static bool IsValidSha256Hex(string hex)
+        {
+            if (string.IsNullOrWhiteSpace(hex))
+                return false;
+            string s = hex.Trim();
+            if (s.Length != 64)
+                return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        internal static string ComputeFileSha256(string path)
+        {
+            using (var fs = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        private static bool IsAllowedGitHubDownloadUri(string rawUrl)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out uri))
+                return false;
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string host = uri.Host;
+            return string.Equals(host, "github.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(host, "release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsRegisteredInstallation(string dir)
         {
             if (string.IsNullOrWhiteSpace(dir)) return false;
+            try
+            {
+                string fullDir = NormalizeDirWithTrailingSep(dir);
+                foreach (RegistryKey hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+                {
+                    try
+                    {
+                        using (var key = hive.OpenSubKey(UninstallSubKey, false))
+                        {
+                            string loc = key != null ? key.GetValue("InstallLocation") as string : null;
+                            if (!string.IsNullOrWhiteSpace(loc) &&
+                                string.Equals(NormalizeDirWithTrailingSep(loc), fullDir, StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static string NormalizeDirWithTrailingSep(string dir)
+        {
+            string full = Path.GetFullPath(dir);
+            return full.EndsWith("\\", StringComparison.Ordinal) ? full : full + "\\";
+        }
+
+        internal static bool IsPathInsideDirectory(string candidateDir, string baseDir)
+        {
+            if (string.IsNullOrWhiteSpace(candidateDir) || string.IsNullOrWhiteSpace(baseDir))
+                return false;
+            try
+            {
+                string cand = NormalizeDirWithTrailingSep(candidateDir);
+                string root = NormalizeDirWithTrailingSep(baseDir);
+                return cand.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool IsProtectedInstallDir(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            if (dir.Length < 3 || dir[1] != ':' || (dir[2] != '\\' && dir[2] != '/'))
+                return false;
             string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
             string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            return (!string.IsNullOrEmpty(pf) && dir.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
-                   (!string.IsNullOrEmpty(pf86) && dir.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
-                   (!string.IsNullOrEmpty(win) && dir.StartsWith(win, StringComparison.OrdinalIgnoreCase));
+            return IsPathInsideDirectory(dir, pf) ||
+                   IsPathInsideDirectory(dir, pf86) ||
+                   IsPathInsideDirectory(dir, win);
         }
     }
 }

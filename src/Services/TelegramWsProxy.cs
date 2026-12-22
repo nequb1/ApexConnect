@@ -311,7 +311,11 @@ namespace ApexConnect.Services
             }
 
             if (listener == null)
+            {
+                try { _cts.Dispose(); } catch { }
+                _cts = null;
                 throw new InvalidOperationException("Не удалось открыть порт TG WS Proxy.");
+            }
 
             _listener = listener;
             CancellationToken runToken = _cts.Token;
@@ -357,6 +361,7 @@ namespace ApexConnect.Services
             CancellationToken ct)
         {
             using (var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            using (pumpCts.Token.Register(() => { try { if (closeStreams != null) closeStreams(); } catch { } }))
             {
                 Task up = upFactory(pumpCts.Token);
                 Task down = downFactory(pumpCts.Token);
@@ -1394,14 +1399,14 @@ namespace ApexConnect.Services
                     int rtt = (int)swCached.ElapsedMilliseconds;
                     if (rtt > MaxHealthyHandshakeMs)
                     {
-                        WsAttemptCandidate slowRemoved;
-                        _lastWorkingRoutePerDc.TryRemove(signedDc, out slowRemoved);
+                        ((ICollection<KeyValuePair<int, WsAttemptCandidate>>)_lastWorkingRoutePerDc).Remove(
+                            new KeyValuePair<int, WsAttemptCandidate>(signedDc, cachedCand));
                         TriggerBackgroundReprobe(signedDc, rtt, ct);
                     }
                     return cachedRes.Stream;
                 }
-                WsAttemptCandidate removed;
-                _lastWorkingRoutePerDc.TryRemove(signedDc, out removed);
+                ((ICollection<KeyValuePair<int, WsAttemptCandidate>>)_lastWorkingRoutePerDc).Remove(
+                    new KeyValuePair<int, WsAttemptCandidate>(signedDc, cachedCand));
             }
 
             // 2. Try verified CF domains FIRST sorted by lowest measured ping/RTT (plus explicit user DC override if configured)
@@ -1446,19 +1451,23 @@ namespace ApexConnect.Services
                     }
                 }
             }
-            else if (_cachedCfDomains != null && _cachedCfDomains.Count > 0)
+            else
             {
-                // Warmup hasn't finished yet: immediately race first 4 decoded CF domains (both WSS:443 and WS:80)
-                var quickResolve = new List<Task<WsAttemptCandidate>>();
-                int quickCount = Math.Min(4, _cachedCfDomains.Count);
-                for (int i = 0; i < quickCount; i++)
-                    quickResolve.Add(ResolveCfCandidateAsync(_cachedCfDomains[i], dc, isMedia, ct));
-                WsAttemptCandidate[] quickResolved = await Task.WhenAll(quickResolve).ConfigureAwait(false);
-                foreach (WsAttemptCandidate qc in quickResolved)
+                var cachedCfSnapshot = _cachedCfDomains;
+                if (cachedCfSnapshot != null && cachedCfSnapshot.Count > 0)
                 {
-                    if (qc == null) continue;
-                    primaryWave.Add(new WsAttemptCandidate { Ip = qc.Ip, Sni = qc.Sni, HttpHost = qc.HttpHost, Strategy = DpiStrategy.Direct, UseTls = false, CfDomainTag = qc.CfDomainTag });
-                    primaryWave.Add(qc); // WSS 443
+                    // Warmup hasn't finished yet: immediately race first 4 decoded CF domains (both WSS:443 and WS:80)
+                    var quickResolve = new List<Task<WsAttemptCandidate>>();
+                    int quickCount = Math.Min(4, cachedCfSnapshot.Count);
+                    for (int i = 0; i < quickCount; i++)
+                        quickResolve.Add(ResolveCfCandidateAsync(cachedCfSnapshot[i], dc, isMedia, ct));
+                    WsAttemptCandidate[] quickResolved = await Task.WhenAll(quickResolve).ConfigureAwait(false);
+                    foreach (WsAttemptCandidate qc in quickResolved)
+                    {
+                        if (qc == null) continue;
+                        primaryWave.Add(new WsAttemptCandidate { Ip = qc.Ip, Sni = qc.Sni, HttpHost = qc.HttpHost, Strategy = DpiStrategy.Direct, UseTls = false, CfDomainTag = qc.CfDomainTag });
+                        primaryWave.Add(qc); // WSS 443
+                    }
                 }
             }
 
@@ -1700,7 +1709,9 @@ namespace ApexConnect.Services
                     if (strategy != DpiStrategy.Direct)
                         inner = new FragmentingStream(tcp.Client, tcp.GetStream(), strategy, 3);
 
-                    ssl = new SslStream(inner, false, (s, cert, chain, errs) => true);
+                    bool isSniFronted = !string.Equals(sni, httpHost, StringComparison.OrdinalIgnoreCase);
+                    ssl = new SslStream(inner, false, (s, cert, chain, errs) =>
+                        ValidateWsServerCertificate(cert, errs, httpHost, isSniFronted));
                     using (var tlsDelayCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                     {
                         Task auth12 = ssl.AuthenticateAsClientAsync(sni, null, SslProtocols.Tls12, false);
@@ -1796,12 +1807,150 @@ namespace ApexConnect.Services
             if (!headerEndFound)
                 return "WS заголовок > 4KB";
             string resp = Encoding.ASCII.GetString(buf, 0, total);
-            if (resp.StartsWith("HTTP/1.1 101", StringComparison.OrdinalIgnoreCase) &&
-                resp.IndexOf("websocket", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                resp.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
+            string validationErr = ValidateWsUpgradeResponse(resp, wsKey);
+            if (validationErr == null)
                 return "OK";
-            int cr = resp.IndexOf('\r');
-            return cr > 0 ? resp.Substring(0, cr) : resp;
+            return validationErr;
+        }
+
+        private static bool ValidateWsServerCertificate(
+            System.Security.Cryptography.X509Certificates.X509Certificate cert,
+            SslPolicyErrors errs,
+            string expectedHost,
+            bool allowSniFrontingMismatch)
+        {
+            if (!allowSniFrontingMismatch)
+                return errs == SslPolicyErrors.None;
+
+            // For SNI-fronted routes, the chain MUST be valid and the leaf certificate MUST ALWAYS match expectedHost
+            // (even if errs == None because the server happened to match the decoy SNI).
+            if ((errs & ~SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None || cert == null)
+                return false;
+            try
+            {
+                var cert2 = cert as System.Security.Cryptography.X509Certificates.X509Certificate2
+                    ?? new System.Security.Cryptography.X509Certificates.X509Certificate2(cert);
+                string host = (expectedHost ?? "").Trim().ToLowerInvariant();
+                foreach (var ext in cert2.Extensions)
+                {
+                    if (ext.Oid != null && ext.Oid.Value == "2.5.29.17") // Subject Alternative Name
+                    {
+                        string formatted = ext.Format(true);
+                        string[] lines = formatted.Split(new[] { '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                        foreach (string raw in lines)
+                        {
+                            int eq = raw.IndexOf('=');
+                            if (eq <= 0) continue;
+                            string label = raw.Substring(0, eq).Trim();
+                            if (label.IndexOf("DNS", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            string pattern = raw.Substring(eq + 1).Trim().ToLowerInvariant();
+                            if (CertHostMatches(pattern, host))
+                                return true;
+                        }
+                    }
+                }
+                string cn = cert2.GetNameInfo(System.Security.Cryptography.X509Certificates.X509NameType.DnsName, false);
+                return !string.IsNullOrEmpty(cn) && CertHostMatches(cn.Trim().ToLowerInvariant(), host);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool CertHostMatches(string pattern, string host)
+        {
+            if (string.IsNullOrEmpty(pattern) || string.IsNullOrEmpty(host))
+                return false;
+            if (string.Equals(pattern, host, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (pattern.StartsWith("*.", StringComparison.Ordinal) && pattern.Length > 2)
+            {
+                string suffix = pattern.Substring(1); // ".example.com"
+                if (host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string prefix = host.Substring(0, host.Length - suffix.Length);
+                    return prefix.Length > 0 && prefix.IndexOf('.') < 0;
+                }
+            }
+            return false;
+        }
+
+        private static bool HeaderContainsToken(string value, string token)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string[] parts = value.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (string.Equals(parts[i].Trim(), token, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string ValidateWsUpgradeResponse(string resp, string wsKey)
+        {
+            string[] lines = resp.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length == 0)
+                return "WS пустой ответ";
+            string statusLine = lines[0];
+            string[] statusParts = statusLine.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (!statusLine.StartsWith("HTTP/1.1 ", StringComparison.OrdinalIgnoreCase) ||
+                statusParts.Length < 2 || statusParts[1] != "101")
+                return statusLine;
+
+            bool upgradeOk = false;
+            bool connectionOk = false;
+            string acceptVal = null;
+            int acceptCount = 0;
+
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int colon = lines[i].IndexOf(':');
+                if (colon <= 0) continue;
+                string name = lines[i].Substring(0, colon).Trim();
+                string val = lines[i].Substring(colon + 1).Trim();
+
+                if (string.Equals(name, "Upgrade", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (HeaderContainsToken(val, "websocket"))
+                        upgradeOk = true;
+                }
+                else if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (HeaderContainsToken(val, "upgrade"))
+                        connectionOk = true;
+                }
+                else if (string.Equals(name, "Sec-WebSocket-Accept", StringComparison.OrdinalIgnoreCase))
+                {
+                    acceptCount++;
+                    acceptVal = val;
+                }
+                else if (string.Equals(name, "Sec-WebSocket-Protocol", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(val, "binary", StringComparison.OrdinalIgnoreCase))
+                        return "WS неверный subprotocol";
+                }
+                else if (string.Equals(name, "Sec-WebSocket-Extensions", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(val))
+                        return "WS неожиданные extensions";
+                }
+            }
+
+            if (!upgradeOk || !connectionOk || acceptCount != 1 || string.IsNullOrEmpty(acceptVal))
+                return "WS неполные заголовки Upgrade";
+
+            string expectedAccept;
+            using (var sha1 = SHA1.Create())
+            {
+                byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                expectedAccept = Convert.ToBase64String(hash);
+            }
+            if (!string.Equals(acceptVal, expectedAccept, StringComparison.Ordinal))
+                return "WS неверный Sec-WebSocket-Accept";
+
+            return null;
         }
 
         public static byte[] BuildWsBinaryFrame(byte[] payload, int offset, int count, byte[] maskKey)
@@ -1857,36 +2006,75 @@ namespace ApexConnect.Services
             }
         }
 
-        private static async Task<byte[]> ReadWsFrameAsync(Stream ws, SemaphoreSlim writeLock, CancellationToken ct)
+        private sealed class WsFrameState
+        {
+            public bool ExpectingContinuation;
+            public bool CloseSent;
+        }
+
+        private static async Task SendWsControlFrameAsync(Stream ws, byte opcode, byte[] payload, SemaphoreSlim writeLock, CancellationToken ct)
+        {
+            int len = payload != null ? Math.Min(payload.Length, 125) : 0;
+            byte[] maskOut = new byte[4];
+            FillRandomBytes(maskOut);
+            byte[] frame = BuildWsBinaryFrame(payload ?? new byte[0], 0, len, maskOut);
+            frame[0] = (byte)(0x80 | (opcode & 0x0F));
+            await writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await ws.WriteAsync(frame, 0, frame.Length, ct).ConfigureAwait(false);
+                await ws.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                writeLock.Release();
+            }
+        }
+
+        private static async Task<byte[]> ReadWsFrameAsync(Stream ws, SemaphoreSlim writeLock, WsFrameState state, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 byte[] hdr = new byte[2];
                 await TlsBypassEngine.ReadExactAsync(ws, hdr, 0, 2, ct).ConfigureAwait(false);
+                bool fin = (hdr[0] & 0x80) != 0;
+                int rsv = hdr[0] & 0x70;
                 int opcode = hdr[0] & 0x0F;
                 bool masked = (hdr[1] & 0x80) != 0;
                 long len = hdr[1] & 0x7F;
+
+                if (rsv != 0)
+                    throw new IOException("WS protocol error: non-zero RSV bits");
+                if (masked)
+                    throw new IOException("WS protocol error: server frame must not be masked");
+
+                bool isControl = (opcode & 0x08) != 0;
+                bool isValidOpcode = opcode == 0x00 || opcode == 0x01 || opcode == 0x02 ||
+                                     opcode == 0x08 || opcode == 0x09 || opcode == 0x0A;
+                if (!isValidOpcode)
+                    throw new IOException("WS protocol error: reserved opcode");
+                if (isControl && (!fin || len > 125))
+                    throw new IOException("WS protocol error: invalid control frame");
 
                 if (len == 126)
                 {
                     byte[] ext = new byte[2];
                     await TlsBypassEngine.ReadExactAsync(ws, ext, 0, 2, ct).ConfigureAwait(false);
                     len = (ext[0] << 8) | ext[1];
+                    if (len < 126)
+                        throw new IOException("WS protocol error: non-minimal 16-bit length");
                 }
                 else if (len == 127)
                 {
                     byte[] ext = new byte[8];
                     await TlsBypassEngine.ReadExactAsync(ws, ext, 0, 8, ct).ConfigureAwait(false);
+                    if ((ext[0] & 0x80) != 0)
+                        throw new IOException("WS protocol error: invalid 64-bit length");
                     len = 0;
                     for (int i = 0; i < 8; i++)
                         len = (len << 8) | ext[i];
-                }
-
-                byte[] mask = null;
-                if (masked)
-                {
-                    mask = new byte[4];
-                    await TlsBypassEngine.ReadExactAsync(ws, mask, 0, 4, ct).ConfigureAwait(false);
+                    if (len < 65536)
+                        throw new IOException("WS protocol error: non-minimal 64-bit length");
                 }
 
                 if (len < 0 || len > 16 * 1024 * 1024)
@@ -1896,34 +2084,64 @@ namespace ApexConnect.Services
                 if (len > 0)
                     await TlsBypassEngine.ReadExactAsync(ws, payload, 0, (int)len, ct).ConfigureAwait(false);
 
-                if (masked && mask != null)
-                {
-                    for (int i = 0; i < payload.Length; i++)
-                        payload[i] ^= mask[i & 3];
-                }
-
                 if (opcode == 0x08)
+                {
+                    if (payload.Length == 1)
+                        throw new IOException("WS protocol error: invalid Close payload length 1");
+                    if (payload.Length >= 2)
+                    {
+                        int closeCode = (payload[0] << 8) | payload[1];
+                        bool validCode = (closeCode >= 1000 && closeCode <= 1003) ||
+                                         (closeCode >= 1007 && closeCode <= 1011) ||
+                                         (closeCode >= 3000 && closeCode <= 4999);
+                        if (!validCode)
+                            throw new IOException("WS protocol error: invalid Close status code " + closeCode);
+                        if (payload.Length > 2)
+                        {
+                            try { new UTF8Encoding(false, true).GetString(payload, 2, payload.Length - 2); }
+                            catch (DecoderFallbackException) { throw new IOException("WS protocol error: invalid UTF-8 Close reason"); }
+                        }
+                    }
+                    if (!state.CloseSent)
+                    {
+                        state.CloseSent = true;
+                        byte[] closeReply = payload.Length >= 2 ? new byte[] { payload[0], payload[1] } : new byte[] { 0x03, 0xE8 };
+                        try
+                        {
+                            using (var closeCts = new CancellationTokenSource(1000))
+                                await SendWsControlFrameAsync(ws, 0x08, closeReply, writeLock, closeCts.Token).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
                     return null;
+                }
                 if (opcode == 0x09)
                 {
-                    byte[] maskOut = new byte[4];
-                    FillRandomBytes(maskOut);
-                    byte[] pong = BuildWsBinaryFrame(payload, 0, payload.Length, maskOut);
-                    pong[0] = 0x8A;
-                    await writeLock.WaitAsync(ct).ConfigureAwait(false);
-                    try
-                    {
-                        await ws.WriteAsync(pong, 0, pong.Length, ct).ConfigureAwait(false);
-                        await ws.FlushAsync(ct).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        writeLock.Release();
-                    }
+                    await SendWsControlFrameAsync(ws, 0x0A, payload, writeLock, ct).ConfigureAwait(false);
                     continue;
                 }
                 if (opcode == 0x0A)
                     continue;
+
+                if (opcode == 0x01 && fin && payload.Length > 0)
+                {
+                    try { new UTF8Encoding(false, true).GetString(payload); }
+                    catch (DecoderFallbackException) { throw new IOException("WS protocol error: invalid UTF-8 text frame"); }
+                }
+
+                if (opcode == 0x00)
+                {
+                    if (!state.ExpectingContinuation)
+                        throw new IOException("WS protocol error: unexpected continuation frame");
+                    if (fin)
+                        state.ExpectingContinuation = false;
+                }
+                else
+                {
+                    if (state.ExpectingContinuation)
+                        throw new IOException("WS protocol error: expected continuation frame");
+                    state.ExpectingContinuation = !fin;
+                }
 
                 return payload;
             }
@@ -2024,9 +2242,10 @@ namespace ApexConnect.Services
 
         private static async Task PumpWsToStreamAsync(Stream ws, AesCtrCipher wsDec, NetworkStream dst, AesCtrCipher dstEnc, SemaphoreSlim wsWriteLock, CancellationToken ct)
         {
+            var wsState = new WsFrameState();
             while (!ct.IsCancellationRequested)
             {
-                byte[] payload = await ReadWsFrameAsync(ws, wsWriteLock, ct).ConfigureAwait(false);
+                byte[] payload = await ReadWsFrameAsync(ws, wsWriteLock, wsState, ct).ConfigureAwait(false);
                 if (payload == null) break;
                 if (payload.Length == 0) continue;
                 if (wsDec != null) wsDec.Transform(payload, 0, payload.Length);

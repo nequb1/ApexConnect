@@ -33,8 +33,72 @@ namespace ApexConnect.UI
         private SteamApexInfo _steamInfo;
         private readonly ObservableCollection<EndpointCheckResult> _endpoints = new ObservableCollection<EndpointCheckResult>();
         private readonly DispatcherTimer _statusTimer;
+        private readonly object _dpiStateLock = new object();
         private bool _dpiPausedByApex;
         private DateTime _apexLaunchGraceUntilUtc = DateTime.MinValue;
+        private volatile bool _isShuttingDown;
+        private CancellationTokenSource _autoSearchCts;
+        private int _proxyPoolProbeBusy;
+        private int _discordRestartBusy;
+        private string _tgSecretBacking = "";
+        private bool _tgSecretRevealed;
+        private Button _btnToggleTgSecret;
+
+        private int ActiveProxyPort
+        {
+            get { return _proxy.IsRunning ? _proxy.ListenPort : (_config != null && _config.ProxyPort > 0 ? _config.ProxyPort : 18080); }
+        }
+
+        private bool IsDpiPausedByApex
+        {
+            get { lock (_dpiStateLock) { return _dpiPausedByApex; } }
+            set { lock (_dpiStateLock) { _dpiPausedByApex = value; } }
+        }
+
+        private DateTime ApexLaunchGraceUntilUtc
+        {
+            get { lock (_dpiStateLock) { return _apexLaunchGraceUntilUtc; } }
+            set { lock (_dpiStateLock) { _apexLaunchGraceUntilUtc = value; } }
+        }
+
+        private void CancelActiveAutoSearch()
+        {
+            var cts = Interlocked.Exchange(ref _autoSearchCts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
+        private bool CanStartDpiNow(bool isResume, out string blockReason)
+        {
+            blockReason = null;
+            if (_isShuttingDown || _shutdownCts.IsCancellationRequested || EmbeddedZapretEngine.IsShuttingDown)
+            {
+                blockReason = "Приложение завершает работу.";
+                return false;
+            }
+            if (_config != null && _config.AutoPauseZapretForApex)
+            {
+                if (EmbeddedZapretEngine.IsApexRunning())
+                {
+                    blockReason = "Apex Legends запущен — встроенный WinDivert на паузе ради EA Javelin.";
+                    return false;
+                }
+                if (DateTime.UtcNow < ApexLaunchGraceUntilUtc)
+                {
+                    blockReason = "Идёт запуск Apex Legends — защитный интервал паузы WinDivert ещё активен.";
+                    return false;
+                }
+                if (!isResume && IsDpiPausedByApex)
+                {
+                    blockReason = "Встроенный DPI-движок на паузе из-за Apex Legends.";
+                    return false;
+                }
+            }
+            return true;
+        }
 
         private Grid _rootTransitionHost;
         private Border _outerShell;
@@ -683,21 +747,33 @@ namespace ApexConnect.UI
                 {
                     SyncConfigFromUi();
                     if (EmbeddedZapretEngine.IsRunning())
+                    {
+                        CancelActiveAutoSearch();
+                        IsDpiPausedByApex = false;
                         EmbeddedZapretEngine.Stop();
+                    }
                     else
                     {
-                        try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
-                        catch (Exception ex) { LoggerService.Warn(ex.Message); }
+                        string reason;
+                        if (!CanStartDpiNow(false, out reason))
+                        {
+                            LoggerService.Warn("Запуск DPI отложен: " + reason);
+                        }
+                        else
+                        {
+                            try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
+                            catch (Exception ex) { LoggerService.Warn(ex.Message); }
+                        }
                     }
                     _proxy.RefreshPacIfRunning(_config);
                     RefreshConflictsList();
                     RefreshLiveStatuses();
                 });
 
-            // Quick toggle: Apex PAC / Proxy 18080
+            // Quick toggle: Apex PAC / Proxy
             _quickPacPillBtn = CreateRailQuickToggleButton(
                 "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 17.93A8 8 0 0 1 4.07 13H8v-2H4.07A8 8 0 0 1 11 4.07V8h2V4.07A8 8 0 0 1 19.93 11H16v2h3.93A8 8 0 0 1 13 19.93V16h-2v3.93z",
-                "Apex User-Mode Proxy + PAC (127.0.0.1:18080)",
+                string.Format("Apex User-Mode Proxy + PAC (127.0.0.1:{0})", ActiveProxyPort),
                 () =>
                 {
                     SyncConfigFromUi();
@@ -1046,7 +1122,7 @@ namespace ApexConnect.UI
             };
             linksRow.Children.Add(CreateFooterLink("Подключить Telegram (1443)", () => ConnectTelegramMtprotoAction()));
             linksRow.Children.Add(new TextBlock { Text = "•", Foreground = Theme.TextMuted, Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
-            linksRow.Children.Add(CreateFooterLink("Перезапустить Discord", () => RestartDiscordAction(true)));
+            linksRow.Children.Add(CreateFooterLink("Перезапустить Discord", () => { var _ = RestartDiscordAction(true); }));
             linksRow.Children.Add(new TextBlock { Text = "•", Foreground = Theme.TextMuted, Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
             linksRow.Children.Add(CreateAsyncFooterLink("Диагностика", async () => { NavigateTo("diag"); await RunEndpointDiagnosticsAsync(false); }));
             linksRow.Children.Add(new TextBlock { Text = "•", Foreground = Theme.TextMuted, Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
@@ -1186,7 +1262,8 @@ namespace ApexConnect.UI
             var btnStopDpi = Theme.CreateSecondaryButton("Стоп", 34);
             btnStopDpi.Click += (s, e) =>
             {
-                _dpiPausedByApex = false;
+                CancelActiveAutoSearch();
+                IsDpiPausedByApex = false;
                 EmbeddedZapretEngine.Stop();
                 _proxy.RefreshPacIfRunning(_config);
                 RefreshConflictsList();
@@ -1355,12 +1432,12 @@ namespace ApexConnect.UI
             var discordBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
             var btnDiscordDirect = Theme.CreateButton("Перезапустить Discord (через встроенный движок)", Theme.StatusGreen, Theme.BrushFromHex("#059669"), 36, 12.5);
             btnDiscordDirect.Margin = new Thickness(0, 0, 10, 6);
-            btnDiscordDirect.Click += (s, e) => RestartDiscordAction(true);
+            btnDiscordDirect.Click += async (s, e) => await RestartDiscordAction(true);
             discordBtns.Children.Add(btnDiscordDirect);
 
-            var btnDiscordProxy = Theme.CreateSecondaryButton("Перезапустить Discord (через прокси 18080)", 36);
+            var btnDiscordProxy = Theme.CreateSecondaryButton(string.Format("Перезапустить Discord (через прокси {0})", ActiveProxyPort), 36);
             btnDiscordProxy.Margin = new Thickness(0, 0, 10, 6);
-            btnDiscordProxy.Click += (s, e) => RestartDiscordAction(false);
+            btnDiscordProxy.Click += async (s, e) => await RestartDiscordAction(false);
             discordBtns.Children.Add(btnDiscordProxy);
             dpiStack.Children.Add(discordBtns);
 
@@ -1394,26 +1471,55 @@ namespace ApexConnect.UI
             tgGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(95) });
             tgGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tgGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tgGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _tgSecretBacking = (_config.TgWsSecret ?? "").Trim();
+            _tgSecretRevealed = false;
 
             _txtTgPort = Theme.CreateTextBox(_config.TgWsPort.ToString());
             _txtTgPort.Margin = new Thickness(0, 0, 8, 0);
-            _txtTgSecret = Theme.CreateTextBox(_config.TgWsSecret);
+            _txtTgSecret = Theme.CreateTextBox(new string('•', Math.Max(8, _tgSecretBacking.Length)));
             _txtTgSecret.Margin = new Thickness(0, 0, 8, 0);
             _txtTgSecret.FontFamily = new FontFamily("Consolas");
+            _txtTgSecret.IsReadOnly = true;
+
+            _btnToggleTgSecret = Theme.CreateSecondaryButton("Показать", 34);
+            _btnToggleTgSecret.Margin = new Thickness(0, 0, 8, 0);
+            _btnToggleTgSecret.Click += (s, e) =>
+            {
+                if (_tgSecretRevealed)
+                {
+                    _tgSecretBacking = (_txtTgSecret.Text ?? "").Trim();
+                    _tgSecretRevealed = false;
+                    _txtTgSecret.IsReadOnly = true;
+                    _txtTgSecret.Text = new string('•', Math.Max(8, _tgSecretBacking.Length));
+                    _btnToggleTgSecret.Content = "Показать";
+                }
+                else
+                {
+                    _tgSecretRevealed = true;
+                    _txtTgSecret.Text = _tgSecretBacking;
+                    _txtTgSecret.IsReadOnly = false;
+                    _btnToggleTgSecret.Content = "Скрыть";
+                }
+            };
 
             var regenSecretBtn = Theme.CreateSecondaryButton("Новый ключ", 34);
             regenSecretBtn.Click += (s, e) =>
             {
                 byte[] b = new byte[16];
                 using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
-                _txtTgSecret.Text = BitConverter.ToString(b).Replace("-", "").ToLowerInvariant();
+                _tgSecretBacking = BitConverter.ToString(b).Replace("-", "").ToLowerInvariant();
+                _txtTgSecret.Text = _tgSecretRevealed ? _tgSecretBacking : new string('•', _tgSecretBacking.Length);
             };
 
             Grid.SetColumn(_txtTgPort, 0);
             Grid.SetColumn(_txtTgSecret, 1);
-            Grid.SetColumn(regenSecretBtn, 2);
+            Grid.SetColumn(_btnToggleTgSecret, 2);
+            Grid.SetColumn(regenSecretBtn, 3);
             tgGrid.Children.Add(_txtTgPort);
             tgGrid.Children.Add(_txtTgSecret);
+            tgGrid.Children.Add(_btnToggleTgSecret);
             tgGrid.Children.Add(regenSecretBtn);
             tgStack.Children.Add(tgGrid);
 
@@ -1441,7 +1547,7 @@ namespace ApexConnect.UI
             btnConnectMtproto.Click += (s, e) => ConnectTelegramMtprotoAction();
             tgBtns.Children.Add(btnConnectMtproto);
 
-            var btnConnectSocks = Theme.CreateSecondaryButton("Подключить как SOCKS5 (18080)", 36);
+            var btnConnectSocks = Theme.CreateSecondaryButton(string.Format("Подключить как SOCKS5 ({0})", ActiveProxyPort), 36);
             btnConnectSocks.Margin = new Thickness(0, 0, 10, 6);
             btnConnectSocks.Click += (s, e) => ConnectTelegramDesktopAction();
             tgBtns.Children.Add(btnConnectSocks);
@@ -1810,7 +1916,11 @@ namespace ApexConnect.UI
                 MessageBox.Show("Введите корректный домен, например: rutracker.org", "Домены Zapret", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            SiteCatalogService.AddUserDomain(norm, isExclude);
+            if (!SiteCatalogService.AddUserDomain(norm, isExclude))
+            {
+                LoggerService.Warn(string.Format("Не удалось добавить домен '{0}' (возможно, он уже есть или нет доступа к файлу списка).", norm));
+                return;
+            }
             _txtCustomDomain.Text = "";
             ReloadDpiAfterListChange();
             RefreshUserDomainsLists();
@@ -1820,10 +1930,20 @@ namespace ApexConnect.UI
 
         private void ReloadDpiAfterListChange()
         {
-            if (!_isSearchingPreset && EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator())
+            string reason;
+            if (!_isSearchingPreset && EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator() && CanStartDpiNow(false, out reason))
             {
                 string preset = _config.BuiltInDpiPreset;
-                Task.Run(() => { try { EmbeddedZapretEngine.Start(preset); } catch { } });
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        string innerReason;
+                        if (CanStartDpiNow(false, out innerReason))
+                            EmbeddedZapretEngine.Start(preset);
+                    }
+                    catch { }
+                });
             }
         }
 
@@ -1871,7 +1991,11 @@ namespace ApexConnect.UI
                 };
                 delBtn.Click += (s, e) =>
                 {
-                    SiteCatalogService.RemoveUserDomain(domain, isExclude);
+                    if (!SiteCatalogService.RemoveUserDomain(domain, isExclude))
+                    {
+                        LoggerService.Warn("Не удалось удалить домен из списка: " + domain);
+                        return;
+                    }
                     ReloadDpiAfterListChange();
                     RefreshUserDomainsLists();
                     RefreshSitesCatalogList();
@@ -1997,7 +2121,11 @@ namespace ApexConnect.UI
                         {
                             var toAdd = new List<string> { captured.Domain };
                             if (captured.ExtraDomains != null) toAdd.AddRange(captured.ExtraDomains);
-                            SiteCatalogService.AddUserDomains(toAdd, false);
+                            if (SiteCatalogService.AddUserDomains(toAdd, false) <= 0)
+                            {
+                                LoggerService.Warn("Не удалось обновить список доменов для " + captured.Domain);
+                                return;
+                            }
                             ReloadDpiAfterListChange();
                             RefreshUserDomainsLists();
                             RefreshSitesCatalogList();
@@ -2020,7 +2148,11 @@ namespace ApexConnect.UI
                         {
                             var toAdd = new List<string> { captured.Domain };
                             if (captured.ExtraDomains != null) toAdd.AddRange(captured.ExtraDomains);
-                            SiteCatalogService.AddUserDomains(toAdd, true);
+                            if (SiteCatalogService.AddUserDomains(toAdd, true) <= 0)
+                            {
+                                LoggerService.Warn("Не удалось обновить список исключений для " + captured.Domain);
+                                return;
+                            }
                             ReloadDpiAfterListChange();
                             RefreshUserDomainsLists();
                             RefreshSitesCatalogList();
@@ -2992,7 +3124,7 @@ namespace ApexConnect.UI
                 }
 
                 LoggerService.Info(viaProxy
-                    ? "Запуск проверки узлов через локальный прокси 18080..."
+                    ? string.Format("Запуск проверки узлов через локальный прокси {0}...", proxyPort.Value)
                     : "Запуск прямой проверки узлов (через встроенный DPI-движок / сеть)...");
 
                 var tasks = new List<Task>();
@@ -3014,11 +3146,25 @@ namespace ApexConnect.UI
 
         private async Task TestProxyPoolActionAsync()
         {
-            SyncConfigFromUi();
-            LauncherService.SaveConfig(_config);
-            string report = await DiagnosticsService.ProbeProxyPoolAsync(_config, _proxy.ListenPort);
-            LoggerService.Info("Проверка пула прокси:\n" + report);
-            MessageBox.Show(report, "Пул резервных прокси", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (Interlocked.CompareExchange(ref _proxyPoolProbeBusy, 1, 0) != 0)
+                return;
+            try
+            {
+                SyncConfigFromUi();
+                LauncherService.SaveConfig(_config);
+                string report = await DiagnosticsService.ProbeProxyPoolAsync(_config, _proxy.ListenPort);
+                LoggerService.Info("Проверка пула прокси:\n" + report);
+                MessageBox.Show(report, "Пул резервных прокси", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                LoggerService.Warn("Ошибка проверки пула прокси: " + ex.Message);
+                MessageBox.Show("Ошибка проверки пула прокси:\n" + ex.Message, "Пул резервных прокси", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _proxyPoolProbeBusy, 0);
+            }
         }
 
         private async Task RefreshAlternativesNowActionAsync()
@@ -3061,7 +3207,8 @@ namespace ApexConnect.UI
 
             if (_proxy.IsRunning || _tgWs.IsRunning || EmbeddedZapretEngine.IsRunning())
             {
-                _dpiPausedByApex = false;
+                CancelActiveAutoSearch();
+                IsDpiPausedByApex = false;
                 _proxy.Stop();
                 _tgWs.Stop();
                 EmbeddedZapretEngine.Stop();
@@ -3072,8 +3219,16 @@ namespace ApexConnect.UI
                 if (_config.EnableTgWsProxy) _tgWs.Start(_config);
                 if (_config.EnableBuiltInDpiEngine)
                 {
-                    try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
-                    catch (Exception ex) { LoggerService.Warn("DPI-движок: " + ex.Message); }
+                    string reason;
+                    if (!CanStartDpiNow(false, out reason))
+                    {
+                        LoggerService.Warn("DPI-движок не запущен: " + reason);
+                    }
+                    else
+                    {
+                        try { EmbeddedZapretEngine.Start(_config.BuiltInDpiPreset); }
+                        catch (Exception ex) { LoggerService.Warn("DPI-движок: " + ex.Message); }
+                    }
                 }
             }
 
@@ -3088,17 +3243,28 @@ namespace ApexConnect.UI
             {
                 SyncConfigFromUi();
                 LauncherService.SaveConfig(_config);
-                _dpiPausedByApex = false;
+                string reason;
+                if (!CanStartDpiNow(false, out reason))
+                {
+                    LoggerService.Warn("Применение стратегии отложено: " + reason);
+                    MessageBox.Show(reason, "Встроенный DPI-движок", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                IsDpiPausedByApex = false;
                 string preset = _config.BuiltInDpiPreset;
                 Task.Run(async () =>
                 {
                     try
                     {
+                        string innerReason;
+                        if (!CanStartDpiNow(false, out innerReason))
+                            return;
                         EmbeddedZapretEngine.Start(preset);
                         await Task.Delay(1000, _shutdownCts.Token).ConfigureAwait(false);
                         await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
                         await Dispatcher.InvokeAsync(() =>
                         {
+                            if (_isShuttingDown) return;
                             _proxy.RefreshPacIfRunning(_config);
                             RefreshConflictsList();
                             RefreshLiveStatuses();
@@ -3108,8 +3274,11 @@ namespace ApexConnect.UI
                     catch (Exception ex)
                     {
                         LoggerService.Warn(ex.Message);
-                        var unusedOp = Dispatcher.BeginInvoke(new Action(() =>
-                            MessageBox.Show(ex.Message, "Встроенный DPI-движок", MessageBoxButton.OK, MessageBoxImage.Warning)));
+                        if (!_isShuttingDown)
+                        {
+                            var unusedOp = Dispatcher.BeginInvoke(new Action(() =>
+                                MessageBox.Show(ex.Message, "Встроенный DPI-движок", MessageBoxButton.OK, MessageBoxImage.Warning)));
+                        }
                     }
                 });
             }
@@ -3135,9 +3304,8 @@ namespace ApexConnect.UI
             {
                 LoggerService.Error("Не удалось открыть Telegram: " + ex.Message);
                 MessageBox.Show(
-                    string.Format("Добавьте прокси в Telegram Desktop вручную:\nТип: MTProto\nСервер: 127.0.0.1\nПорт: {0}\nКлюч: {1}",
-                        _tgWs.IsRunning ? _tgWs.ListenPort : _config.TgWsPort,
-                        LauncherService.NormalizeMtprotoSecret(_config.TgWsSecret)),
+                    string.Format("Добавьте прокси в Telegram Desktop вручную:\nТип: MTProto\nСервер: 127.0.0.1\nПорт: {0}\nКлюч: используйте кнопку «Копировать tg://» или «Показать» на вкладке Telegram.",
+                        _tgWs.IsRunning ? _tgWs.ListenPort : _config.TgWsPort),
                     "TG WS Proxy (MTProto)", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
@@ -3317,7 +3485,8 @@ namespace ApexConnect.UI
 
                 foreach (string mode in EmbeddedZapretEngine.YoutubeWsModes)
                 {
-                    if (_shutdownCts.IsCancellationRequested || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()))
+                    string reason;
+                    if (!CanStartDpiNow(false, out reason))
                         break;
 
                     _dpiCardValueText.Text = "Подбор WS...";
@@ -3376,12 +3545,18 @@ namespace ApexConnect.UI
                     }
                 }
 
-                if (_shutdownCts.IsCancellationRequested || (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()))
+                string wsEndBlock;
+                if (!CanStartDpiNow(false, out wsEndBlock))
                     return;
 
                 completedNormally = true;
                 EmbeddedZapretEngine.SetYoutubeWsMode(bestMode);
-                await Task.Run(() => EmbeddedZapretEngine.Start(preset));
+                await Task.Run(() =>
+                {
+                    string innerBlock;
+                    if (CanStartDpiNow(false, out innerBlock))
+                        EmbeddedZapretEngine.Start(preset);
+                });
                 if (!anyFull)
                 {
                     LoggerService.Warn("Автоподбор WS: нет успешного замера. Восстановлен прежний режим.");
@@ -3409,8 +3584,8 @@ namespace ApexConnect.UI
             }
             finally
             {
-                if (!completedNormally && !_forceRealExit && !_shutdownCts.IsCancellationRequested &&
-                    !(_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning()))
+                string wsFinallyBlock;
+                if (!completedNormally && !_forceRealExit && CanStartDpiNow(false, out wsFinallyBlock))
                 {
                     try
                     {
@@ -3439,10 +3614,20 @@ namespace ApexConnect.UI
                 return;
             }
 
+            string searchBlockReason;
+            if (!CanStartDpiNow(false, out searchBlockReason))
+            {
+                LoggerService.Warn("Автоподбор отложен: " + searchBlockReason);
+                return;
+            }
+
             _isSearchingPreset = true;
             _btnAutoFindDpi.IsEnabled = false;
             _btnAutoFindDpi.Content = "Подбор...";
             if (_btnAutoFindWs != null) _btnAutoFindWs.IsEnabled = false;
+            CancelActiveAutoSearch();
+            var searchCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+            _autoSearchCts = searchCts;
             try
             {
                 SyncConfigFromUi();
@@ -3454,13 +3639,14 @@ namespace ApexConnect.UI
                         startPreset,
                         status => Dispatcher.BeginInvoke(new Action(() =>
                         {
+                            if (_isShuttingDown) return;
                             _dpiCardValueText.Text = "Подбор...";
                             _dpiEngineStatusText.Text = status;
                         })),
-                        _shutdownCts.Token,
+                        searchCts.Token,
                         stopForApex));
 
-                if (res != null && !string.IsNullOrEmpty(res.SelectedPreset))
+                if (res != null && !string.IsNullOrEmpty(res.SelectedPreset) && res.AppliedSuccessfully)
                 {
                     _config.BuiltInDpiPreset = res.SelectedPreset;
                     if (!string.IsNullOrEmpty(res.SelectedYoutubeWsMode))
@@ -3497,15 +3683,23 @@ namespace ApexConnect.UI
                             res.BestScore != null ? res.BestScore.Score : 0, res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k"));
                     }
                 }
-
-                if (restartDiscordAfter)
+                else if (res != null && !res.AppliedSuccessfully && !searchCts.IsCancellationRequested)
                 {
-                    int port = _proxy.IsRunning ? _proxy.ListenPort : _config.ProxyPort;
+                    LoggerService.Warn("Автоподбор завершён, но стратегия не была запущена — конфигурация не изменена.");
+                }
+
+                if (restartDiscordAfter && !searchCts.IsCancellationRequested)
+                {
+                    int port = ActiveProxyPort;
                     LauncherService.TryLaunchDiscord(true, port);
                 }
 
                 RefreshConflictsList();
                 RefreshLiveStatuses();
+            }
+            catch (OperationCanceledException)
+            {
+                LoggerService.Info("Автоподбор стратегий отменён.");
             }
             catch (Exception ex)
             {
@@ -3513,6 +3707,10 @@ namespace ApexConnect.UI
             }
             finally
             {
+                if (Interlocked.CompareExchange(ref _autoSearchCts, null, searchCts) == searchCts)
+                {
+                    try { searchCts.Dispose(); } catch { }
+                }
                 _isSearchingPreset = false;
                 _btnAutoFindDpi.IsEnabled = true;
                 _btnAutoFindDpi.Content = string.Format("Автоподбор ({0})", EmbeddedZapretEngine.BuiltInPresets.Length);
@@ -3520,18 +3718,20 @@ namespace ApexConnect.UI
             }
         }
 
-        private async void RestartDiscordAction(bool useBuiltInDpi)
+        private async Task RestartDiscordAction(bool useBuiltInDpi)
         {
+            if (Interlocked.CompareExchange(ref _discordRestartBusy, 1, 0) != 0)
+                return;
             try
             {
                 SyncConfigFromUi();
                 LauncherService.SaveConfig(_config);
 
                 bool effectiveBuiltIn = useBuiltInDpi;
-                if (effectiveBuiltIn && _config.AutoPauseZapretForApex &&
-                    (EmbeddedZapretEngine.IsApexRunning() || DateTime.UtcNow < _apexLaunchGraceUntilUtc))
+                string blockReason;
+                if (effectiveBuiltIn && !CanStartDpiNow(false, out blockReason))
                 {
-                    LoggerService.Warn("Apex Legends запущен (активна пауза WinDivert для EA Javelin) — запускаю Discord через User-Mode прокси 18080.");
+                    LoggerService.Warn(string.Format("{0} Запускаю Discord через User-Mode прокси {1}.", blockReason, ActiveProxyPort));
                     effectiveBuiltIn = false;
                 }
                 else if (effectiveBuiltIn && !EmbeddedZapretEngine.IsRunning())
@@ -3542,14 +3742,14 @@ namespace ApexConnect.UI
                     }
                     catch (Exception dex)
                     {
-                        LoggerService.Warn("Встроенный DPI-движок не запущен (" + dex.Message + ") — запускаю Discord через User-Mode прокси 18080.");
+                        LoggerService.Warn(string.Format("Встроенный DPI-движок не запущен ({0}) — запускаю Discord через User-Mode прокси {1}.", dex.Message, ActiveProxyPort));
                         effectiveBuiltIn = false;
                     }
                 }
 
                 if (effectiveBuiltIn && _config.AutoSwitchDpiPreset && NetworkFixerService.IsAdministrator() && !_isSearchingPreset)
                 {
-                    DpiProbeScore quick = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(CancellationToken.None);
+                    DpiProbeScore quick = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token);
                     if (!quick.AllDiscordOk)
                     {
                         LoggerService.Warn("Discord не отвечает при текущем обходе — автоматически подбираю рабочий пресет Zapret...");
@@ -3561,10 +3761,10 @@ namespace ApexConnect.UI
                 if (!effectiveBuiltIn && !_proxy.IsRunning)
                     _proxy.Start(_config);
 
-                int port = _proxy.IsRunning ? _proxy.ListenPort : _config.ProxyPort;
+                int port = ActiveProxyPort;
                 if (!LauncherService.TryLaunchDiscord(effectiveBuiltIn, port))
                 {
-                    MessageBox.Show("Discord не найден в %LocalAppData%\\Discord.", "Discord", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show("Не удалось запустить Discord (не найден в %LocalAppData%\\Discord или не пройдена проверка подписи).", "Discord", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
                 RefreshConflictsList();
                 RefreshLiveStatuses();
@@ -3573,6 +3773,10 @@ namespace ApexConnect.UI
             {
                 LoggerService.Error("Ошибка запуска Discord: " + ex.Message);
                 MessageBox.Show(ex.Message, "Discord", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _discordRestartBusy, 0);
             }
         }
 
@@ -3585,9 +3789,10 @@ namespace ApexConnect.UI
                 RefreshSteamAndApexInfo();
                 if (_config.AutoPauseZapretForApex)
                 {
-                    _apexLaunchGraceUntilUtc = DateTime.UtcNow.AddSeconds(45);
+                    CancelActiveAutoSearch();
+                    ApexLaunchGraceUntilUtc = DateTime.UtcNow.AddSeconds(45);
                     if (EmbeddedZapretEngine.IsRunning())
-                        _dpiPausedByApex = true;
+                        IsDpiPausedByApex = true;
                 }
                 LauncherService.LaunchApexViaSteam(_steamInfo, _config, _proxy, _tgWs);
                 RefreshConflictsList();
@@ -3762,10 +3967,20 @@ namespace ApexConnect.UI
                 _tgWs.Start(_config);
             EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
             NetworkFixerService.ApplyBrowserQuicPolicy(_config.DisableBrowserQuic);
-            if (EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator())
+            string resetDpiBlock;
+            if (EmbeddedZapretEngine.IsRunning() && NetworkFixerService.IsAdministrator() && CanStartDpiNow(false, out resetDpiBlock))
             {
                 string defaultPreset = _config.BuiltInDpiPreset;
-                Task.Run(() => { try { EmbeddedZapretEngine.Start(defaultPreset); } catch { } });
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        string innerBlock;
+                        if (CanStartDpiNow(false, out innerBlock))
+                            EmbeddedZapretEngine.Start(defaultPreset);
+                    }
+                    catch { }
+                });
             }
             RefreshSteamAndApexInfo();
             RefreshAdapters();
@@ -3821,7 +4036,9 @@ namespace ApexConnect.UI
             int tgPort;
             if (int.TryParse(_txtTgPort.Text, out tgPort) && tgPort > 1024 && tgPort < 65536)
                 _config.TgWsPort = tgPort;
-            _config.TgWsSecret = (_txtTgSecret.Text ?? "").Trim();
+            if (_tgSecretRevealed)
+                _tgSecretBacking = (_txtTgSecret.Text ?? "").Trim();
+            _config.TgWsSecret = _tgSecretBacking;
             _config.TgDcMappings = _txtTgDcMap.Text ?? "";
 
             _config.EnableBuiltInDpiEngine = _chkBuiltInDpi.IsChecked == true;
@@ -3888,36 +4105,40 @@ namespace ApexConnect.UI
             bool apexUp = _cachedApexUp;
             bool dpiUp = _cachedDpiUp;
             if (apexUp)
-                _apexLaunchGraceUntilUtc = DateTime.MinValue;
+                ApexLaunchGraceUntilUtc = DateTime.MinValue;
 
             if (apexUp && dpiUp && _config.AutoPauseZapretForApex && Interlocked.CompareExchange(ref _dpiToggleBusy, 1, 0) == 0)
             {
-                _dpiPausedByApex = true;
+                CancelActiveAutoSearch();
+                IsDpiPausedByApex = true;
                 Task.Run(() =>
                 {
                     try
                     {
-                        EmbeddedZapretEngine.Stop();
+                        EmbeddedZapretEngine.Stop(true);
                         LoggerService.Warn("Обнаружен запуск Apex Legends — встроенный WinDivert-движок выгружен для EA Javelin.");
-                        Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
+                        if (!_isShuttingDown)
+                            Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
                     }
                     catch { }
                     finally { Interlocked.Exchange(ref _dpiToggleBusy, 0); }
                 });
             }
-            else if (!apexUp && DateTime.UtcNow >= _apexLaunchGraceUntilUtc && _dpiPausedByApex && _config.AutoResumeZapretAfterApex && !dpiUp && _config.EnableBuiltInDpiEngine && !_shutdownCts.IsCancellationRequested && Interlocked.CompareExchange(ref _dpiToggleBusy, 1, 0) == 0)
+            else if (!apexUp && DateTime.UtcNow >= ApexLaunchGraceUntilUtc && IsDpiPausedByApex && _config.AutoResumeZapretAfterApex && !dpiUp && _config.EnableBuiltInDpiEngine && !_isShuttingDown && !_shutdownCts.IsCancellationRequested && Interlocked.CompareExchange(ref _dpiToggleBusy, 1, 0) == 0)
             {
                 string presetToResume = _config.BuiltInDpiPreset;
                 Task.Run(() =>
                 {
                     try
                     {
-                        if (_shutdownCts.IsCancellationRequested)
+                        string resumeBlock;
+                        if (!CanStartDpiNow(true, out resumeBlock))
                             return;
                         EmbeddedZapretEngine.Start(presetToResume);
-                        _dpiPausedByApex = false;
+                        IsDpiPausedByApex = false;
                         LoggerService.Success("Apex Legends закрыт — встроенный DPI-движок для Discord/YouTube восстановлен.");
-                        Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
+                        if (!_isShuttingDown)
+                            Dispatcher.BeginInvoke(new Action(() => { _proxy.RefreshPacIfRunning(_config); RefreshConflictsList(); RefreshLiveStatuses(); }));
                     }
                     catch (Exception ex)
                     {
@@ -4060,15 +4281,26 @@ namespace ApexConnect.UI
                 RunAdminSync(() => { });
                 return;
             }
+            string hybridBlock;
+            if (!CanStartDpiNow(false, out hybridBlock))
+            {
+                LoggerService.Warn("Применение HYBRID отложено: " + hybridBlock);
+                MessageBox.Show(hybridBlock, "Встроенный DPI-движок", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
             Task.Run(async () =>
             {
                 try
                 {
+                    string innerBlock;
+                    if (!CanStartDpiNow(false, out innerBlock))
+                        return;
                     EmbeddedZapretEngine.Start(hybrid);
                     await Task.Delay(1000, _shutdownCts.Token).ConfigureAwait(false);
                     await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
                     await Dispatcher.InvokeAsync(() =>
                     {
+                        if (_isShuttingDown) return;
                         _proxy.RefreshPacIfRunning(_config);
                         RefreshConflictsList();
                         RefreshLiveStatuses();
@@ -4424,7 +4656,10 @@ namespace ApexConnect.UI
         {
             if (_cleanedUp) return;
             _cleanedUp = true;
+            _isShuttingDown = true;
 
+            try { EmbeddedZapretEngine.MarkShuttingDown(); } catch { }
+            try { CancelActiveAutoSearch(); } catch { }
             try { _statusTimer.Stop(); } catch { }
             try { _shutdownCts.Cancel(); } catch { }
             try

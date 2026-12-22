@@ -26,6 +26,7 @@ namespace ApexConnect.Services
         private readonly NetworkStream _inner;
         private readonly DpiStrategy _strategy;
         private readonly int _fragSize;
+        private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private bool _firstWriteDone;
 
         public FragmentingStream(Socket socket, NetworkStream inner, DpiStrategy strategy, int fragSize)
@@ -68,11 +69,16 @@ namespace ApexConnect.Services
             return _inner.EndRead(asyncResult);
         }
 
+        private static void ValidateBufferArgs(byte[] buffer, int offset, int count)
+        {
+            if (buffer == null) throw new ArgumentNullException("buffer");
+            if (offset < 0 || count < 0 || offset + count > buffer.Length)
+                throw new ArgumentOutOfRangeException("count");
+        }
+
         public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback callback, object state)
         {
-            if (_firstWriteDone)
-                return _inner.BeginWrite(buffer, offset, count, callback, state);
-
+            ValidateBufferArgs(buffer, offset, count);
             var tcs = new TaskCompletionSource<bool>(state);
             WriteAsync(buffer, offset, count, CancellationToken.None).ContinueWith(t =>
             {
@@ -99,18 +105,30 @@ namespace ApexConnect.Services
 
         public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            if (!_firstWriteDone)
+            ValidateBufferArgs(buffer, offset, count);
+            if (count == 0)
+                return;
+
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                _firstWriteDone = true;
-                byte[] slice = new byte[count];
-                Buffer.BlockCopy(buffer, offset, slice, 0, count);
-                if (TlsBypassEngine.IsTlsClientHello(slice, count))
+                if (!_firstWriteDone)
                 {
-                    await TlsBypassEngine.SendWithStrategyAsync(_socket, _inner, slice, count, _strategy, _fragSize, cancellationToken).ConfigureAwait(false);
-                    return;
+                    _firstWriteDone = true;
+                    byte[] slice = new byte[count];
+                    Buffer.BlockCopy(buffer, offset, slice, 0, count);
+                    if (TlsBypassEngine.IsTlsClientHello(slice, count))
+                    {
+                        await TlsBypassEngine.SendWithStrategyAsync(_socket, _inner, slice, count, _strategy, _fragSize, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
                 }
+                await _inner.WriteAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
             }
-            await _inner.WriteAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false);
+            finally
+            {
+                _writeLock.Release();
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -118,6 +136,7 @@ namespace ApexConnect.Services
             if (disposing)
             {
                 try { _inner.Dispose(); } catch { }
+                try { _writeLock.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
@@ -165,18 +184,34 @@ namespace ApexConnect.Services
                     int extType = (buf[pos] << 8) | buf[pos + 1];
                     int extLen = (buf[pos + 2] << 8) | buf[pos + 3];
                     pos += 4;
+                    if (extLen < 0 || pos + extLen > extEnd)
+                        break;
 
-                    if (extType == 0x0000 && pos + 5 <= extEnd)
+                    int thisExtEnd = pos + extLen;
+                    if (extType == 0x0000 && extLen >= 5)
                     {
-                        int nameLen = (buf[pos + 3] << 8) | buf[pos + 4];
-                        int nameOffset = pos + 5;
-                        if (nameLen > 0 && nameOffset + nameLen <= extEnd)
+                        int listLen = (buf[pos] << 8) | buf[pos + 1];
+                        int listEnd = pos + 2 + listLen;
+                        if (listLen >= 3 && listEnd <= thisExtEnd)
                         {
-                            sniLength = nameLen;
-                            return nameOffset;
+                            int entryPos = pos + 2;
+                            while (entryPos + 3 <= listEnd)
+                            {
+                                byte nameType = buf[entryPos];
+                                int nameLen = (buf[entryPos + 1] << 8) | buf[entryPos + 2];
+                                int nameOffset = entryPos + 3;
+                                if (nameOffset + nameLen > listEnd)
+                                    break;
+                                if (nameType == 0x00 && nameLen > 0)
+                                {
+                                    sniLength = nameLen;
+                                    return nameOffset;
+                                }
+                                entryPos = nameOffset + nameLen;
+                            }
                         }
                     }
-                    pos += extLen;
+                    pos = thisExtEnd;
                 }
             }
             catch { }
@@ -424,7 +459,12 @@ namespace ApexConnect.Services
                 if (schemeIdx > 0)
                 {
                     string scheme = work.Substring(0, schemeIdx).Trim().ToUpperInvariant();
-                    protocol = scheme.StartsWith("HTTP") ? "HTTP" : "SOCKS5";
+                    if (scheme == "HTTP")
+                        protocol = "HTTP";
+                    else if (scheme == "SOCKS5" || scheme == "SOCKS" || scheme == "SOCKS5H")
+                        protocol = "SOCKS5";
+                    else
+                        return null;
                     work = work.Substring(schemeIdx + 3);
                 }
 

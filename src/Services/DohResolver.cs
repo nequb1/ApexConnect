@@ -13,6 +13,13 @@ namespace ApexConnect.Services
 {
     public static class DohResolver
     {
+        private class DohQueryResult
+        {
+            public List<IPAddress> Addresses = new List<IPAddress>();
+            public int MinTtlSeconds = int.MaxValue;
+            public bool HasValidTtl;
+        }
+
         private class CacheEntry
         {
             public List<IPAddress> Addresses { get; set; }
@@ -69,8 +76,8 @@ namespace ApexConnect.Services
                 return new List<IPAddress>();
 
             IPAddress directIp;
-            if (IPAddress.TryParse(hostname, out directIp))
-                return new List<IPAddress> { directIp };
+            if (IPAddress.TryParse(hostname.Trim(), out directIp))
+                return IsValidPublicIpv4(directIp) ? new List<IPAddress> { directIp } : new List<IPAddress>();
 
             List<IPAddress> dohIps = await ResolveAsync(hostname, ct).ConfigureAwait(false);
             if (dohIps != null && dohIps.Count > 0)
@@ -127,6 +134,10 @@ namespace ApexConnect.Services
                         list.Add(ip);
                 }
             }
+            catch (OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested) throw;
+            }
             catch { }
             return list;
         }
@@ -137,8 +148,8 @@ namespace ApexConnect.Services
                 return new List<IPAddress>();
 
             IPAddress directIp;
-            if (IPAddress.TryParse(hostname, out directIp))
-                return new List<IPAddress> { directIp };
+            if (IPAddress.TryParse(hostname.Trim(), out directIp))
+                return IsValidPublicIpv4(directIp) ? new List<IPAddress> { directIp } : new List<IPAddress>();
 
             CacheEntry cached;
             if (Cache.TryGetValue(hostname, out cached) && cached.ExpiresAt > DateTime.UtcNow)
@@ -147,18 +158,20 @@ namespace ApexConnect.Services
             DohEndpointDef[] currentEndpoints = _orderedEndpoints;
             string escaped = Uri.EscapeDataString(hostname);
             var merged = new List<IPAddress>();
+            int minTtl = int.MaxValue;
+            bool allAcceptedHavePositiveTtl = true;
 
             // Fast race: return quickly once any healthy DoH responds (+180ms grace for diverse IPs) instead of waiting 1500ms on a dead server
             using (var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                var tasks = new List<Task<List<IPAddress>>>(currentEndpoints.Length);
+                var tasks = new List<Task<DohQueryResult>>(currentEndpoints.Length);
                 foreach (DohEndpointDef ep in currentEndpoints)
                     tasks.Add(QuerySingleDohAsync(string.Format(ep.Template, escaped), raceCts.Token));
 
                 DateTime? graceDeadlineUtc = null;
                 while (tasks.Count > 0)
                 {
-                    Task<List<IPAddress>> finished;
+                    Task<DohQueryResult> finished;
                     if (graceDeadlineUtc.HasValue)
                     {
                         int remainMs = (int)(graceDeadlineUtc.Value - DateTime.UtcNow).TotalMilliseconds;
@@ -173,8 +186,11 @@ namespace ApexConnect.Services
                             Task winner = await Task.WhenAny(waitList).ConfigureAwait(false);
                             graceCts.Cancel();
                             if (winner == delayTask)
+                            {
+                                ct.ThrowIfCancellationRequested();
                                 break;
-                            finished = (Task<List<IPAddress>>)winner;
+                            }
+                            finished = (Task<DohQueryResult>)winner;
                         }
                     }
                     else
@@ -183,14 +199,27 @@ namespace ApexConnect.Services
                     }
 
                     tasks.Remove(finished);
-                    List<IPAddress> list = null;
-                    try { list = await finished.ConfigureAwait(false); } catch { }
-                    if (list == null || list.Count == 0) continue;
+                    DohQueryResult res = null;
+                    try { res = await finished.ConfigureAwait(false); }
+                    catch (OperationCanceledException) { if (ct.IsCancellationRequested) throw; }
+                    catch { }
+                    if (res == null || res.Addresses.Count == 0) continue;
 
-                    foreach (var ip in list)
+                    bool contributed = false;
+                    foreach (var ip in res.Addresses)
                     {
                         if (!merged.Contains(ip) && merged.Count < 8)
+                        {
                             merged.Add(ip);
+                            contributed = true;
+                        }
+                    }
+                    if (contributed)
+                    {
+                        if (!res.HasValidTtl || res.MinTtlSeconds <= 0)
+                            allAcceptedHavePositiveTtl = false;
+                        else if (res.MinTtlSeconds < minTtl)
+                            minTtl = res.MinTtlSeconds;
                     }
                     if (merged.Count >= 8)
                         break;
@@ -200,12 +229,14 @@ namespace ApexConnect.Services
                 raceCts.Cancel();
             }
 
-            if (merged.Count > 0)
+            ct.ThrowIfCancellationRequested();
+            if (merged.Count > 0 && allAcceptedHavePositiveTtl && minTtl > 0 && minTtl < int.MaxValue)
             {
+                int cacheSeconds = Math.Min(minTtl, 300);
                 Cache[hostname] = new CacheEntry
                 {
                     Addresses = new List<IPAddress>(merged),
-                    ExpiresAt = DateTime.UtcNow.AddMinutes(5)
+                    ExpiresAt = DateTime.UtcNow.AddSeconds(cacheSeconds)
                 };
                 PruneCacheIfNeeded();
             }
@@ -270,31 +301,31 @@ namespace ApexConnect.Services
         private static async Task<Tuple<DohEndpointDef, int, bool>> ProbeDohEndpointAsync(DohEndpointDef ep, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
-            var ips = await QuerySingleDohAsync(string.Format(ep.Template, "cloudflare.com"), ct).ConfigureAwait(false);
+            var res = await QuerySingleDohAsync(string.Format(ep.Template, "cloudflare.com"), ct).ConfigureAwait(false);
             sw.Stop();
-            return Tuple.Create(ep, Math.Max(1, (int)sw.ElapsedMilliseconds), ips != null && ips.Count > 0);
+            return Tuple.Create(ep, Math.Max(1, (int)sw.ElapsedMilliseconds), res != null && res.Addresses.Count > 0);
         }
 
-        private static async Task<List<IPAddress>> QuerySingleDohAsync(string url, CancellationToken ct)
+        private static async Task<DohQueryResult> QuerySingleDohAsync(string url, CancellationToken ct)
         {
-            var ips = new List<IPAddress>();
+            var result = new DohQueryResult { HasValidTtl = true };
             try
             {
                 using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                 using (var resp = await Http.SendAsync(req, ct).ConfigureAwait(false))
                 {
                     if (!resp.IsSuccessStatusCode)
-                        return ips;
+                        return result;
 
                     string json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     var serializer = new JavaScriptSerializer();
                     var parsed = serializer.Deserialize<Dictionary<string, object>>(json);
                     if (parsed == null || !parsed.ContainsKey("Answer"))
-                        return ips;
+                        return result;
 
                     var answers = parsed["Answer"] as ArrayList;
                     if (answers == null)
-                        return ips;
+                        return result;
 
                     foreach (object item in answers)
                     {
@@ -303,13 +334,30 @@ namespace ApexConnect.Services
                         if (!row.ContainsKey("type") || Convert.ToInt32(row["type"]) != 1) continue;
                         if (!row.ContainsKey("data")) continue;
                         IPAddress ip;
-                        if (IPAddress.TryParse(Convert.ToString(row["data"]), out ip) && IsValidPublicIpv4(ip) && !ips.Contains(ip))
-                            ips.Add(ip);
+                        if (IPAddress.TryParse(Convert.ToString(row["data"]), out ip) && IsValidPublicIpv4(ip) && !result.Addresses.Contains(ip))
+                        {
+                            result.Addresses.Add(ip);
+                            int ttl;
+                            if (row.ContainsKey("TTL") && int.TryParse(Convert.ToString(row["TTL"]), out ttl) && ttl > 0)
+                            {
+                                if (ttl < result.MinTtlSeconds)
+                                    result.MinTtlSeconds = ttl;
+                            }
+                            else
+                            {
+                                result.HasValidTtl = false;
+                                result.MinTtlSeconds = 0;
+                            }
+                        }
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested) throw;
+            }
             catch { }
-            return ips;
+            return result;
         }
 
         public static void ClearCache()

@@ -172,25 +172,93 @@ namespace ApexConnect.Services
 
         public static SiteCatalogEntry[] GetCatalog()
         {
-            return CatalogEntries;
+            var copy = new SiteCatalogEntry[CatalogEntries.Length];
+            for (int i = 0; i < CatalogEntries.Length; i++)
+            {
+                SiteCatalogEntry src = CatalogEntries[i];
+                copy[i] = new SiteCatalogEntry
+                {
+                    Domain = src.Domain,
+                    Name = src.Name,
+                    Category = src.Category,
+                    Mode = src.Mode,
+                    Note = src.Note,
+                    ExtraDomains = src.ExtraDomains != null ? (string[])src.ExtraDomains.Clone() : new string[0]
+                };
+            }
+            return copy;
         }
 
         public static string NormalizeDomain(string input)
         {
             if (string.IsNullOrWhiteSpace(input))
                 return null;
-            string s = input.Trim().ToLowerInvariant();
-            if (s.StartsWith("http://")) s = s.Substring(7);
-            else if (s.StartsWith("https://")) s = s.Substring(8);
-            int slash = s.IndexOf('/');
-            if (slash >= 0) s = s.Substring(0, slash);
-            int colon = s.IndexOf(':');
-            if (colon >= 0) s = s.Substring(0, colon);
-            s = s.Trim().TrimStart('.', '^');
-            if (s.StartsWith("www.")) s = s.Substring(4);
-            if (s.Length < 3 || !s.Contains(".") || s.Contains(" ") || s.Contains("\t"))
+            string s = input.Trim();
+            foreach (char c in s)
+            {
+                if (char.IsControl(c) || char.IsWhiteSpace(c))
+                    return null;
+            }
+            if (s.IndexOf('@') >= 0)
                 return null;
-            return s;
+
+            string host = s;
+            if (s.IndexOf("://", StringComparison.Ordinal) >= 0)
+            {
+                Uri uri;
+                if (!Uri.TryCreate(s, UriKind.Absolute, out uri))
+                    return null;
+                if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                    return null;
+                if (!string.IsNullOrEmpty(uri.UserInfo))
+                    return null;
+                host = uri.Host;
+            }
+            else
+            {
+                if (host.IndexOf('?') >= 0 || host.IndexOf('#') >= 0)
+                    return null;
+                int slash = host.IndexOf('/');
+                if (slash >= 0) host = host.Substring(0, slash);
+                int colon = host.IndexOf(':');
+                if (colon >= 0)
+                {
+                    int parsedPort;
+                    if (!int.TryParse(host.Substring(colon + 1), out parsedPort) || parsedPort <= 0 || parsedPort > 65535)
+                        return null;
+                    host = host.Substring(0, colon);
+                }
+            }
+
+            host = host.Trim().TrimStart('^').Trim('.').ToLowerInvariant();
+            if (host.StartsWith("www.", StringComparison.Ordinal))
+                host = host.Substring(4);
+            if (host.Length < 3 || host.Length > 253 || !host.Contains("."))
+                return null;
+            if (Uri.CheckHostName(host) != UriHostNameType.Dns)
+                return null;
+
+            string[] labels = host.Split('.');
+            if (labels.Length < 2)
+                return null;
+            foreach (string label in labels)
+            {
+                if (label.Length == 0 || label.Length > 63)
+                    return null;
+                if (label[0] == '-' || label[label.Length - 1] == '-')
+                    return null;
+                foreach (char ch in label)
+                {
+                    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-';
+                    if (!ok)
+                        return null;
+                }
+            }
+            string tld = labels[labels.Length - 1];
+            if (tld.Length < 2)
+                return null;
+            return host;
         }
 
         public static List<string> GetUserIncludeDomains()
@@ -237,17 +305,23 @@ namespace ApexConnect.Services
         public static int AddUserDomains(IEnumerable<string> rawDomains, bool isExclude)
         {
             if (rawDomains == null) return 0;
-            EmbeddedZapretEngine.EnsureExtracted();
-            lock (ListFileLock)
+            lock (EmbeddedZapretEngine.StartLock)
             {
+                EmbeddedZapretEngine.EnsureExtracted();
+                lock (ListFileLock)
+                {
                 if (!Directory.Exists(ListsDir))
                     Directory.CreateDirectory(ListsDir);
 
                 string targetPath = isExclude ? UserExcludePath : UserIncludePath;
                 string oppositePath = isExclude ? UserIncludePath : UserExcludePath;
 
-                var targetList = ReadDomainList(targetPath);
-                var oppositeList = ReadDomainList(oppositePath);
+                List<string> targetList;
+                List<string> oppositeList;
+                if (!TryReadDomainList(targetPath, out targetList) || !TryReadDomainList(oppositePath, out oppositeList))
+                    return 0;
+
+                var originalTarget = new List<string>(targetList);
                 var targetSet = new HashSet<string>(targetList.Select(x => x.TrimStart('^')), StringComparer.OrdinalIgnoreCase);
                 int added = 0;
                 int removedOpposite = 0;
@@ -264,11 +338,20 @@ namespace ApexConnect.Services
                     }
                 }
 
+                if (added == 0 && removedOpposite == 0)
+                    return 0;
+
                 if (added > 0 && !WriteDomainList(targetPath, targetList))
                     return 0;
-                if (removedOpposite > 0)
-                    WriteDomainList(oppositePath, oppositeList);
-                return added;
+
+                if (removedOpposite > 0 && !WriteDomainList(oppositePath, oppositeList))
+                {
+                    if (added > 0 && !WriteDomainList(targetPath, originalTarget))
+                        LoggerService.Warn("Не удалось откатить список доменов после ошибки переноса: " + Path.GetFileName(targetPath));
+                    return 0;
+                }
+                return added > 0 ? added : removedOpposite;
+                }
             }
         }
 
@@ -276,14 +359,19 @@ namespace ApexConnect.Services
         {
             string norm = NormalizeDomain(domain);
             if (norm == null) return false;
-            lock (ListFileLock)
+            lock (EmbeddedZapretEngine.StartLock)
             {
-                string targetPath = isExclude ? UserExcludePath : UserIncludePath;
-                var list = ReadDomainList(targetPath);
-                int removed = list.RemoveAll(x => string.Equals(x.TrimStart('^'), norm, StringComparison.OrdinalIgnoreCase));
-                if (removed > 0)
-                    return WriteDomainList(targetPath, list);
-                return false;
+                lock (ListFileLock)
+                {
+                    string targetPath = isExclude ? UserExcludePath : UserIncludePath;
+                    List<string> list;
+                    if (!TryReadDomainList(targetPath, out list))
+                        return false;
+                    int removed = list.RemoveAll(x => string.Equals(x.TrimStart('^'), norm, StringComparison.OrdinalIgnoreCase));
+                    if (removed > 0)
+                        return WriteDomainList(targetPath, list);
+                    return false;
+                }
             }
         }
 
@@ -311,9 +399,16 @@ namespace ApexConnect.Services
 
         private static List<string> ReadDomainList(string path)
         {
-            var list = new List<string>();
+            List<string> list;
+            TryReadDomainList(path, out list);
+            return list;
+        }
+
+        private static bool TryReadDomainList(string path, out List<string> list)
+        {
+            list = new List<string>();
             if (!File.Exists(path))
-                return list;
+                return true;
             try
             {
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -325,13 +420,18 @@ namespace ApexConnect.Services
                     if (seen.Add(t))
                         list.Add(t);
                 }
+                return true;
             }
-            catch { }
-            return list;
+            catch (Exception ex)
+            {
+                LoggerService.Warn("Не удалось прочитать список доменов (" + Path.GetFileName(path) + "): " + ex.Message);
+                return false;
+            }
         }
 
         private static bool WriteDomainList(string path, List<string> domains)
         {
+            string tmpPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 string dir = Path.GetDirectoryName(path);
@@ -340,13 +440,21 @@ namespace ApexConnect.Services
                 string content = domains.Count > 0
                     ? string.Join(Environment.NewLine, domains) + Environment.NewLine
                     : "";
-                File.WriteAllText(path, content, new UTF8Encoding(false));
+                File.WriteAllText(tmpPath, content, new UTF8Encoding(false));
+                if (File.Exists(path))
+                    File.Replace(tmpPath, path, null);
+                else
+                    File.Move(tmpPath, path);
                 return true;
             }
             catch (Exception ex)
             {
                 LoggerService.Warn("Не удалось сохранить список доменов (" + Path.GetFileName(path) + "): " + ex.Message);
                 return false;
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             }
         }
     }

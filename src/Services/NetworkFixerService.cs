@@ -3,11 +3,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using ApexConnect.Models;
 using Microsoft.Win32;
@@ -22,6 +26,37 @@ namespace ApexConnect.Services
 
         private const string BeginMarker = "# BEGIN APEXCONNECT";
         private const string EndMarker = "# END APEXCONNECT";
+        private static readonly object HostsSync = new object();
+
+        private static string GetSystemExe(string relativeExe)
+        {
+            return Path.Combine(Environment.SystemDirectory, relativeExe);
+        }
+
+        private static bool IsSafeAdapterName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 256)
+                return false;
+            foreach (char c in name)
+            {
+                if (c == '"' || c == '\r' || c == '\n' || char.IsControl(c))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsSafeServiceName(string name)
+        {
+            return !string.IsNullOrWhiteSpace(name) && Regex.IsMatch(name, @"^[A-Za-z0-9_.\- ]{1,128}$");
+        }
+
+        private static string ParseStrictIpv4(string raw, string paramLabel)
+        {
+            IPAddress ip;
+            if (!IPAddress.TryParse((raw ?? "").Trim(), out ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+                throw new ArgumentException("Некорректный IPv4-адрес для " + paramLabel + ".");
+            return ip.ToString();
+        }
 
         private static readonly string[] ManagedHosts =
         {
@@ -84,8 +119,8 @@ namespace ApexConnect.Services
 
         public static void SetAdapterDns(string adapterName, string primaryDns, string secondaryDns)
         {
-            if (string.IsNullOrWhiteSpace(adapterName))
-                throw new ArgumentException("Адаптер не выбран.");
+            if (!IsSafeAdapterName(adapterName))
+                throw new ArgumentException("Выбран некорректный сетевой адаптер.");
 
             if (string.IsNullOrWhiteSpace(primaryDns))
             {
@@ -94,15 +129,18 @@ namespace ApexConnect.Services
             }
             else
             {
-                RunNetsh(string.Format("interface ipv4 set dns name=\"{0}\" static {1} primary", adapterName, primaryDns));
-                if (!string.IsNullOrWhiteSpace(secondaryDns))
-                    RunNetsh(string.Format("interface ipv4 add dns name=\"{0}\" {1} index=2", adapterName, secondaryDns));
+                string pIp = ParseStrictIpv4(primaryDns, "основного DNS");
+                string sIp = string.IsNullOrWhiteSpace(secondaryDns) ? null : ParseStrictIpv4(secondaryDns, "резервного DNS");
 
-                TryEnableWindows11Doh(primaryDns);
-                if (!string.IsNullOrWhiteSpace(secondaryDns))
-                    TryEnableWindows11Doh(secondaryDns);
+                RunNetsh(string.Format("interface ipv4 set dns name=\"{0}\" static {1} primary", adapterName, pIp));
+                if (!string.IsNullOrEmpty(sIp))
+                    RunNetsh(string.Format("interface ipv4 add dns name=\"{0}\" {1} index=2", adapterName, sIp));
 
-                LoggerService.Success(string.Format("DNS для '{0}' установлен: {1}, {2}", adapterName, primaryDns, secondaryDns));
+                TryEnableWindows11Doh(pIp);
+                if (!string.IsNullOrEmpty(sIp))
+                    TryEnableWindows11Doh(sIp);
+
+                LoggerService.Success(string.Format("DNS для '{0}' установлен: {1}{2}", adapterName, pIp, string.IsNullOrEmpty(sIp) ? "" : ", " + sIp));
             }
 
             FlushDns();
@@ -129,15 +167,13 @@ namespace ApexConnect.Services
 
         public static void FlushDns()
         {
-            RunCommand("ipconfig", "/flushdns");
+            RunCommand(GetSystemExe("ipconfig.exe"), "/flushdns");
             LoggerService.Info("Системный DNS-кэш очищен (ipconfig /flushdns).");
         }
 
         public static async Task PinCleanIpsToHostsAsync()
         {
-            BackupHostsIfNeeded();
-            var lines = ReadHostsWithoutApexConnect(true);
-
+            // Resolve DoH BEFORE acquiring HostsSync and reading hosts to avoid TOCTOU overwrite
             var tasks = new Task<List<System.Net.IPAddress>>[ManagedHosts.Length];
             for (int i = 0; i < ManagedHosts.Length; i++)
                 tasks[i] = DohResolver.ResolveAsync(ManagedHosts[i]);
@@ -162,20 +198,46 @@ namespace ApexConnect.Services
             if (added == 0)
                 throw new InvalidOperationException("Не удалось получить IP через DoH (нет ответа от 1.1.1.1 / dns.google).");
 
-            lines.Add("");
-            lines.AddRange(newEntries);
-            File.WriteAllLines(HostsPath, lines, new UTF8Encoding(false));
+            lock (HostsSync)
+            {
+                BackupHostsIfNeeded();
+                var lines = ReadHostsWithoutApexConnect(true);
+                lines.Add("");
+                lines.AddRange(newEntries);
+                WriteHostsAtomic(lines);
+            }
             FlushDns();
             LoggerService.Success(string.Format("В hosts записано {0} проверенных DoH-маршрутов для Apex/EA.", added));
         }
 
         public static void CleanHosts()
         {
-            BackupHostsIfNeeded();
-            var lines = ReadHostsWithoutApexConnect(true);
-            File.WriteAllLines(HostsPath, lines, new UTF8Encoding(false));
+            lock (HostsSync)
+            {
+                BackupHostsIfNeeded();
+                var lines = ReadHostsWithoutApexConnect(true);
+                WriteHostsAtomic(lines);
+            }
             FlushDns();
             LoggerService.Success("Файл hosts очищен от записей EA / Respawn / ApexConnect.");
+        }
+
+        private static void WriteHostsAtomic(List<string> lines)
+        {
+            string dir = Path.GetDirectoryName(HostsPath);
+            string tmpPath = Path.Combine(dir, "hosts.apexconnect." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllLines(tmpPath, lines, new UTF8Encoding(false));
+                if (File.Exists(HostsPath))
+                    File.Replace(tmpPath, HostsPath, null, true);
+                else
+                    File.Move(tmpPath, HostsPath);
+            }
+            finally
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
         }
 
         private static void BackupHostsIfNeeded()
@@ -192,15 +254,6 @@ namespace ApexConnect.Services
 
             string[] allLines = File.ReadAllLines(HostsPath);
             var result = new List<string>();
-            bool hasPairedEnd = false;
-            int firstBegin = -1;
-            for (int i = 0; i < allLines.Length; i++)
-            {
-                string t = allLines[i].Trim();
-                if (firstBegin < 0 && t == BeginMarker) firstBegin = i;
-                else if (firstBegin >= 0 && t == EndMarker) { hasPairedEnd = true; break; }
-            }
-
             bool inBlock = false;
             for (int i = 0; i < allLines.Length; i++)
             {
@@ -208,21 +261,43 @@ namespace ApexConnect.Services
                 string trimmed = line.Trim();
                 if (trimmed == BeginMarker)
                 {
-                    // Only enter block-skipping mode if a matching EndMarker exists, so a corrupted marker never truncates user hosts
-                    if (hasPairedEnd)
+                    // Check for a matching EndMarker specifically for THIS block before skipping
+                    bool blockHasEnd = false;
+                    for (int j = i + 1; j < allLines.Length; j++)
+                    {
+                        string nextTrim = allLines[j].Trim();
+                        if (nextTrim == EndMarker) { blockHasEnd = true; break; }
+                        if (nextTrim == BeginMarker) break;
+                    }
+                    if (blockHasEnd)
+                    {
                         inBlock = true;
+                        continue;
+                    }
+                    // Unclosed corrupted marker: preserve user lines that follow
+                    result.Add(line);
                     continue;
                 }
                 if (trimmed == EndMarker)
                 {
-                    inBlock = false;
+                    if (inBlock)
+                    {
+                        inBlock = false;
+                        continue;
+                    }
+                    result.Add(line);
                     continue;
                 }
                 if (inBlock)
                     continue;
 
                 if (removeAllEaRespawn && IsEaRespawnHostsLine(line))
+                {
+                    string stripped = RemoveManagedHostnames(line);
+                    if (!string.IsNullOrEmpty(stripped))
+                        result.Add(stripped);
                     continue;
+                }
 
                 result.Add(line);
             }
@@ -231,6 +306,14 @@ namespace ApexConnect.Services
                 result.RemoveAt(result.Count - 1);
 
             return result;
+        }
+
+        private static bool IsManagedEaRespawnHost(string rawHost)
+        {
+            string h = rawHost.TrimEnd('.').ToLowerInvariant();
+            return h == "ea.com" || h.EndsWith(".ea.com") ||
+                   h == "respawn.com" || h.EndsWith(".respawn.com") ||
+                   h == "sdk.split.io";
         }
 
         internal static bool IsEaRespawnHostsLine(string line)
@@ -243,13 +326,37 @@ namespace ApexConnect.Services
             string[] tokens = t.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 1; i < tokens.Length; i++)
             {
-                string h = tokens[i].TrimEnd('.').ToLowerInvariant();
-                if (h == "ea.com" || h.EndsWith(".ea.com") ||
-                    h == "respawn.com" || h.EndsWith(".respawn.com") ||
-                    h == "split.io" || h.EndsWith(".split.io"))
+                if (IsManagedEaRespawnHost(tokens[i]))
                     return true;
             }
             return false;
+        }
+
+        private static string RemoveManagedHostnames(string line)
+        {
+            string comment = "";
+            string body = line;
+            int hash = line.IndexOf('#');
+            if (hash >= 0)
+            {
+                comment = line.Substring(hash);
+                body = line.Substring(0, hash);
+            }
+            string[] tokens = body.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 2)
+                return null;
+
+            var kept = new List<string>();
+            for (int i = 1; i < tokens.Length; i++)
+            {
+                if (!IsManagedEaRespawnHost(tokens[i]))
+                    kept.Add(tokens[i]);
+            }
+            if (kept.Count == 0)
+                return null;
+
+            string rebuilt = tokens[0] + " " + string.Join(" ", kept);
+            return string.IsNullOrEmpty(comment) ? rebuilt : (rebuilt + " " + comment);
         }
 
         public static void FixConflict(ConflictItem item)
@@ -258,27 +365,47 @@ namespace ApexConnect.Services
 
             if (item.Type == "Driver/Service")
             {
+                if (!IsSafeServiceName(item.TargetId))
+                    throw new ArgumentException("Недопустимое имя службы.");
+                bool stopped = false;
                 try
                 {
                     using (var sc = new ServiceController(item.TargetId))
                     {
-                        if (sc.Status != ServiceControllerStatus.Stopped)
+                        if (sc.Status == ServiceControllerStatus.Stopped)
+                        {
+                            stopped = true;
+                        }
+                        else
                         {
                             sc.Stop();
                             sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(5));
+                            stopped = sc.Status == ServiceControllerStatus.Stopped;
                         }
                     }
                 }
                 catch
                 {
-                    RunCommand("sc.exe", string.Format("stop \"{0}\"", item.TargetId), true);
+                    RunCommand(GetSystemExe("sc.exe"), string.Format("stop \"{0}\"", item.TargetId), true);
+                    try
+                    {
+                        using (var sc2 = new ServiceController(item.TargetId))
+                            stopped = sc2.Status == ServiceControllerStatus.Stopped;
+                    }
+                    catch { }
                 }
-                LoggerService.Success(string.Format("Служба/драйвер '{0}' остановлена для совместимости с EA Javelin.", item.TargetId));
+                if (stopped)
+                    LoggerService.Success(string.Format("Служба/драйвер '{0}' остановлена для совместимости с EA Javelin.", item.TargetId));
+                else
+                    LoggerService.Warn(string.Format("Не удалось подтвердить остановку службы/драйвера '{0}'.", item.TargetId));
             }
             else if (item.Type == "Process")
             {
-                KillProcessesByName(item.TargetId);
-                LoggerService.Success(string.Format("Процесс '{0}.exe' завершен.", item.TargetId));
+                bool killed = KillProcessesByName(item.TargetId);
+                if (killed)
+                    LoggerService.Success(string.Format("Процесс '{0}.exe' завершен.", item.TargetId));
+                else
+                    LoggerService.Warn(string.Format("Процесс '{0}.exe' не удалось полностью завершить.", item.TargetId));
             }
             else if (item.Type == "Registry" && item.TargetId == "SCHANNEL")
             {
@@ -315,9 +442,10 @@ namespace ApexConnect.Services
             }
         }
 
-        public static void KillProcessesByName(params string[] processNames)
+        public static bool KillProcessesByName(params string[] processNames)
         {
-            if (processNames == null) return;
+            if (processNames == null) return true;
+            bool allStopped = true;
             foreach (string procName in processNames)
             {
                 if (string.IsNullOrWhiteSpace(procName)) continue;
@@ -332,13 +460,14 @@ namespace ApexConnect.Services
                             if (!p.HasExited)
                             {
                                 p.Kill();
-                                p.WaitForExit(1500);
+                                if (!p.WaitForExit(1500))
+                                    allStopped = false;
                             }
                         }
-                        catch { }
+                        catch { allStopped = false; }
                     }
                 }
-                catch { }
+                catch { allStopped = false; }
                 finally
                 {
                     if (procs != null)
@@ -350,17 +479,22 @@ namespace ApexConnect.Services
                     }
                 }
             }
+            return allStopped;
         }
 
         public static void StopAllWinDivertConflicts()
         {
             string[] names = { "WinDivert", "WinDivert1.4", "WinDivert64", "zapret", "GoodbyeDPI" };
+            string scExe = GetSystemExe("sc.exe");
             foreach (string name in names)
             {
-                RunCommand("sc.exe", string.Format("stop \"{0}\"", name), true);
+                RunCommand(scExe, string.Format("stop \"{0}\"", name), true);
             }
-            KillProcessesByName("winws2", "winws", "goodbyedpi");
-            LoggerService.Success("Конфликтующие драйверы WinDivert/Zapret остановлены.");
+            bool procsStopped = KillProcessesByName("winws2", "winws", "goodbyedpi");
+            if (procsStopped)
+                LoggerService.Success("Конфликтующие драйверы WinDivert/Zapret остановлены.");
+            else
+                LoggerService.Warn("Часть процессов WinDivert/Zapret не успела завершиться — проверьте диспетчер задач.");
         }
 
         public static void FixSchannelRegistry()
@@ -433,14 +567,125 @@ namespace ApexConnect.Services
             }
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_FILE_INFO
+        {
+            public uint cbStruct;
+            public string pcwszFilePath;
+            public IntPtr hFile;
+            public IntPtr pgKnownSubject;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WINTRUST_DATA
+        {
+            public uint cbStruct;
+            public IntPtr pPolicyCallbackData;
+            public IntPtr pSIPClientData;
+            public uint dwUIChoice;
+            public uint fdwRevocationChecks;
+            public uint dwUnionChoice;
+            public IntPtr pFile;
+            public uint dwStateAction;
+            public IntPtr hWVTStateData;
+            public string pwszURLReference;
+            public uint dwProvFlags;
+            public uint dwUIContext;
+        }
+
+        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false, CharSet = CharSet.Unicode)]
+        private static extern uint WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID, IntPtr pWVTData);
+
+        internal static bool VerifyAuthenticodeSignature(string filePath, string requiredPublisherSubstring)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                return false;
+            IntPtr fileInfoPtr = IntPtr.Zero;
+            IntPtr trustDataPtr = IntPtr.Zero;
+            try
+            {
+                var actionGuid = new Guid("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+                var fileInfo = new WINTRUST_FILE_INFO
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)),
+                    pcwszFilePath = filePath,
+                    hFile = IntPtr.Zero,
+                    pgKnownSubject = IntPtr.Zero
+                };
+                fileInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+                Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+
+                var trustData = new WINTRUST_DATA
+                {
+                    cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
+                    dwUIChoice = 2, // WTD_UI_NONE
+                    fdwRevocationChecks = 0, // WTD_REVOKE_NONE (fast offline-safe check)
+                    dwUnionChoice = 1, // WTD_CHOICE_FILE
+                    pFile = fileInfoPtr,
+                    dwStateAction = 1, // WTD_STATEACTION_VERIFY
+                    dwProvFlags = 0x00000080 // WTD_CACHE_ONLY_URL_RETRIEVAL
+                };
+                trustDataPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf(typeof(WINTRUST_DATA)));
+                Marshal.StructureToPtr(trustData, trustDataPtr, false);
+
+                uint status = WinVerifyTrust(IntPtr.Zero, actionGuid, trustDataPtr);
+                try
+                {
+                    // Read back native WINTRUST_DATA so hWVTStateData populated by VERIFY is properly closed
+                    var verifiedData = (WINTRUST_DATA)Marshal.PtrToStructure(trustDataPtr, typeof(WINTRUST_DATA));
+                    verifiedData.dwStateAction = 2; // WTD_STATEACTION_CLOSE
+                    Marshal.StructureToPtr(verifiedData, trustDataPtr, false);
+                    WinVerifyTrust(IntPtr.Zero, actionGuid, trustDataPtr);
+                }
+                catch { }
+
+                if (status != 0)
+                    return false;
+
+                if (!string.IsNullOrEmpty(requiredPublisherSubstring))
+                {
+                    using (var cert = new X509Certificate2(X509Certificate.CreateFromSignedFile(filePath)))
+                    {
+                        string cn = cert.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+                        if (!cn.StartsWith(requiredPublisherSubstring, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (trustDataPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(trustDataPtr);
+                if (fileInfoPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(fileInfoPtr);
+            }
+        }
+
         public static void LaunchJavelinRepair(SteamApexInfo info)
         {
             if (info == null || string.IsNullOrEmpty(info.JavelinInstallerPath) || !File.Exists(info.JavelinInstallerPath))
                 throw new FileNotFoundException("Установщик EAAntiCheat.Installer.exe (Javelin) не найден.");
 
+            string fullPath = Path.GetFullPath(info.JavelinInstallerPath);
+            if (!string.Equals(Path.GetFileName(fullPath), "EAAntiCheat.Installer.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Недопустимое имя исполняемого файла установщика Javelin.");
+
+            string parentDir = Path.GetDirectoryName(fullPath) ?? "";
+            bool inAllowedDir = UpdateService.IsPathInsideDirectory(parentDir, @"C:\Program Files\EA\AC") ||
+                                (!string.IsNullOrEmpty(info.ApexDir) && UpdateService.IsPathInsideDirectory(parentDir, info.ApexDir));
+            if (!inAllowedDir)
+                throw new InvalidOperationException("Установщик Javelin расположен вне доверенного каталога EA/Apex.");
+
+            if (!VerifyAuthenticodeSignature(fullPath, "Electronic Arts"))
+                throw new InvalidOperationException("Цифровая подпись EAAntiCheat.Installer.exe (Electronic Arts) не прошла проверку — запуск отменён.");
+
             using (Process p = Process.Start(new ProcessStartInfo
             {
-                FileName = info.JavelinInstallerPath,
+                FileName = fullPath,
+                WorkingDirectory = parentDir,
                 UseShellExecute = true,
                 Verb = "runas"
             })) { }
@@ -451,33 +696,42 @@ namespace ApexConnect.Services
         {
             var paths = new List<string>();
             if (!string.IsNullOrEmpty(apexDir) && Directory.Exists(apexDir))
-                paths.Add(apexDir);
+                paths.Add(Path.GetFullPath(apexDir));
 
             string acDir = @"C:\Program Files\EA\AC";
             if (Directory.Exists(acDir))
                 paths.Add(acDir);
 
+            // Only exclude app directory if it is NOT a shared download/temp folder
             string selfDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
             if (!string.IsNullOrEmpty(selfDir) && Directory.Exists(selfDir))
-                paths.Add(selfDir);
-
-            string dataDir = LauncherService.GetDataDirectory();
-            if (!string.IsNullOrEmpty(dataDir))
             {
-                if (!Directory.Exists(dataDir))
-                    Directory.CreateDirectory(dataDir);
-                paths.Add(dataDir);
+                string fullSelf = Path.GetFullPath(selfDir);
+                string tempRoot = Path.GetFullPath(Path.GetTempPath());
+                string downloadsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (!UpdateService.IsPathInsideDirectory(fullSelf, tempRoot) &&
+                    !UpdateService.IsPathInsideDirectory(fullSelf, downloadsRoot))
+                    paths.Add(fullSelf);
             }
+
+            // Narrow exclusion strictly to engine\bin (winws2.exe / WinDivert64.sys), NEVER %LocalAppData%\ApexConnect root or update/
+            string engineBinDir = Path.Combine(LauncherService.GetDataDirectory(), "engine", "bin");
+            if (Directory.Exists(engineBinDir))
+                paths.Add(Path.GetFullPath(engineBinDir));
 
             if (paths.Count == 0)
                 throw new DirectoryNotFoundException("Не найдены папки для добавления в исключения.");
 
-            var cmds = new List<string>(paths.Count);
-            foreach (string path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
-                cmds.Add(string.Format("Add-MpPreference -ExclusionPath '{0}'", path.Replace("'", "''")));
+            string joined = string.Join("|", paths.Distinct(StringComparer.OrdinalIgnoreCase));
+            var env = new Dictionary<string, string> { { "APEX_DEFENDER_PATHS", joined } };
+            const string script = "foreach ($p in ($env:APEX_DEFENDER_PATHS -split '\\|')) { if ($p -and (Test-Path -LiteralPath $p)) { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } }";
 
-            RunCommand("powershell.exe", string.Format("-NoProfile -ExecutionPolicy Bypass -Command \"{0}\"", string.Join("; ", cmds)));
-            LoggerService.Success("Папки ApexConnect, движка и Apex Legends добавлены в исключения Защитника Windows.");
+            RunCommand(
+                GetSystemExe(@"WindowsPowerShell\v1.0\powershell.exe"),
+                "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script + "\"",
+                false,
+                env);
+            LoggerService.Success("Проверенные каталоги движка и Apex Legends добавлены в исключения Защитника Windows.");
         }
 
         public static int ClearSafeCaches()
@@ -509,22 +763,29 @@ namespace ApexConnect.Services
 
         private static void RunNetsh(string args, bool ignoreError = false)
         {
-            RunCommand("netsh.exe", args, ignoreError);
+            RunCommand(GetSystemExe("netsh.exe"), args, ignoreError);
         }
 
-        private static void RunCommand(string exe, string args, bool ignoreError = false)
+        private static void RunCommand(string exe, string args, bool ignoreError = false, Dictionary<string, string> extraEnv = null)
         {
             using (var p = new Process())
             {
-                p.StartInfo = new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = exe,
                     Arguments = args,
+                    WorkingDirectory = Environment.SystemDirectory,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                if (extraEnv != null)
+                {
+                    foreach (var kv in extraEnv)
+                        psi.EnvironmentVariables[kv.Key] = kv.Value;
+                }
+                p.StartInfo = psi;
 
                 var errSb = new StringBuilder();
                 p.OutputDataReceived += (s, e) => { };

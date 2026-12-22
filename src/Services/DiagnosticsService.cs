@@ -35,17 +35,41 @@ namespace ApexConnect.Services
             };
         }
 
+        private sealed class TlsCertificateValidationException : Exception
+        {
+            public SslPolicyErrors PolicyErrors { get; private set; }
+            public TlsCertificateValidationException(SslPolicyErrors errors)
+                : base("Недействительный TLS-сертификат (" + errors + ")")
+            {
+                PolicyErrors = errors;
+            }
+        }
+
+        private static async Task<IPAddress> ResolveSystemDnsWithTimeoutAsync(string host, int timeoutMs)
+        {
+            Task<IPAddress[]> dnsTask = Dns.GetHostAddressesAsync(host);
+            await WaitWithTimeoutAsync(dnsTask, timeoutMs).ConfigureAwait(false);
+            IPAddress[] sysAddrs = await dnsTask.ConfigureAwait(false);
+            return sysAddrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? sysAddrs.FirstOrDefault();
+        }
+
         public static async Task CheckEndpointAsync(EndpointCheckResult item, int? localProxyPort = null)
         {
             item.Status = CheckStatus.Pending;
             item.Details = "Проверка DNS и TLS...";
 
+            Task<IPAddress> sysTask = ResolveSystemDnsWithTimeoutAsync(item.Host, 1500);
+            Task<List<IPAddress>> dohTask = DohResolver.ResolveAsync(item.Host);
+
             IPAddress sysIp = null;
             try
             {
-                var sysAddrs = await Dns.GetHostAddressesAsync(item.Host).ConfigureAwait(false);
-                sysIp = sysAddrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? sysAddrs.FirstOrDefault();
+                sysIp = await sysTask.ConfigureAwait(false);
                 item.SystemDns = sysIp != null ? sysIp.ToString() : "Не найден";
+            }
+            catch (System.TimeoutException)
+            {
+                item.SystemDns = "Таймаут DNS";
             }
             catch
             {
@@ -55,7 +79,7 @@ namespace ApexConnect.Services
             IPAddress dohIp = null;
             try
             {
-                var dohAddrs = await DohResolver.ResolveAsync(item.Host).ConfigureAwait(false);
+                var dohAddrs = await dohTask.ConfigureAwait(false);
                 dohIp = dohAddrs.FirstOrDefault();
                 item.DohDns = dohIp != null ? dohIp.ToString() : "Не найден";
             }
@@ -67,11 +91,12 @@ namespace ApexConnect.Services
             bool dnsPoisoned = sysIp == null ||
                                IPAddress.IsLoopback(sysIp) ||
                                sysIp.Equals(IPAddress.Any) ||
-                               (dohIp != null && item.SystemDns == "Ошибка DNS");
+                               (dohIp != null && (item.SystemDns == "Ошибка DNS" || item.SystemDns == "Таймаут DNS"));
 
             var sw = Stopwatch.StartNew();
             bool timedOut = false;
             Exception failureEx = null;
+            IPAddress actualTargetIp = null;
             try
             {
                 if (localProxyPort.HasValue)
@@ -86,6 +111,7 @@ namespace ApexConnect.Services
                 else
                 {
                     IPAddress target = dnsPoisoned ? dohIp : (sysIp ?? dohIp);
+                    actualTargetIp = target;
                     if (target == null)
                     {
                         item.Latency = "—";
@@ -125,7 +151,15 @@ namespace ApexConnect.Services
 
             if (failureEx != null)
             {
-                if (await TryApplyTelegramCfFallbackAsync(item, dohIp ?? sysIp, sw.ElapsedMilliseconds).ConfigureAwait(false))
+                if (failureEx is TlsCertificateValidationException)
+                {
+                    item.Latency = string.Format("{0} мс", sw.ElapsedMilliseconds);
+                    item.Status = CheckStatus.Blocked;
+                    item.Details = failureEx.Message + " (возможна подмена трафика/MITM)";
+                    return;
+                }
+
+                if (await TryApplyTelegramCfFallbackAsync(item, actualTargetIp ?? dohIp ?? sysIp, sw.ElapsedMilliseconds).ConfigureAwait(false))
                     return;
 
                 if (timedOut)
@@ -255,12 +289,17 @@ namespace ApexConnect.Services
         private static async Task ProbeDirectTlsAsync(IPAddress ip, string sniHost, int port)
         {
             Exception firstEx = null;
+            SslPolicyErrors certErrors = SslPolicyErrors.None;
             try
             {
                 using (var tcp = new TcpClient(ip.AddressFamily) { NoDelay = true })
                 {
                     await WaitWithTimeoutAsync(tcp.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
-                    using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errs) => true))
+                    using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errs) =>
+                    {
+                        certErrors = errs;
+                        return errs == SslPolicyErrors.None;
+                    }))
                     {
                         await AuthenticateModernTlsAsync(ssl, sniHost, 3200, System.Security.Authentication.SslProtocols.None).ConfigureAwait(false);
                         return;
@@ -273,16 +312,23 @@ namespace ApexConnect.Services
             }
             catch (Exception ex)
             {
+                if (certErrors != SslPolicyErrors.None)
+                    throw new TlsCertificateValidationException(certErrors);
                 firstEx = ex;
             }
 
             // Retry TLS 1.2 on a fresh socket/SslStream (reusing a failed SslStream always throws InvalidOperationException)
+            certErrors = SslPolicyErrors.None;
             try
             {
                 using (var tcp2 = new TcpClient(ip.AddressFamily) { NoDelay = true })
                 {
                     await WaitWithTimeoutAsync(tcp2.ConnectAsync(ip, port), 2000).ConfigureAwait(false);
-                    using (var ssl2 = new SslStream(tcp2.GetStream(), false, (sender, cert, chain, errs) => true))
+                    using (var ssl2 = new SslStream(tcp2.GetStream(), false, (sender, cert, chain, errs) =>
+                    {
+                        certErrors = errs;
+                        return errs == SslPolicyErrors.None;
+                    }))
                     {
                         await AuthenticateModernTlsAsync(ssl2, sniHost, 3200, System.Security.Authentication.SslProtocols.Tls12).ConfigureAwait(false);
                     }
@@ -290,8 +336,19 @@ namespace ApexConnect.Services
             }
             catch
             {
+                if (certErrors != SslPolicyErrors.None)
+                    throw new TlsCertificateValidationException(certErrors);
                 throw firstEx;
             }
+        }
+
+        private static bool IsHttp2xxStatusLine(string statusLine)
+        {
+            if (string.IsNullOrWhiteSpace(statusLine) || !statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string[] parts = statusLine.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            int code;
+            return parts.Length >= 2 && parts[1].Length == 3 && int.TryParse(parts[1], out code) && code >= 200 && code <= 299;
         }
 
         private static async Task ProbeViaLocalProxyAsync(string host, int port, int proxyPort)
@@ -332,12 +389,26 @@ namespace ApexConnect.Services
                 string header = Encoding.ASCII.GetString(buf, 0, total);
                 int eol = header.IndexOf('\r');
                 string statusLine = eol > 0 ? header.Substring(0, eol) : header;
-                if (!statusLine.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) || statusLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
-                    throw new Exception("Прокси вернул отказ (узел не найден)");
+                if (!IsHttp2xxStatusLine(statusLine))
+                    throw new Exception("Прокси вернул отказ (" + statusLine.Trim() + ")");
 
-                using (var ssl = new SslStream(ns, false, (sender, cert, chain, errs) => true))
+                SslPolicyErrors proxyCertErrors = SslPolicyErrors.None;
+                try
                 {
-                    await AuthenticateModernTlsAsync(ssl, host, 12000).ConfigureAwait(false);
+                    using (var ssl = new SslStream(ns, false, (sender, cert, chain, errs) =>
+                    {
+                        proxyCertErrors = errs;
+                        return errs == SslPolicyErrors.None;
+                    }))
+                    {
+                        await AuthenticateModernTlsAsync(ssl, host, 12000).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    if (proxyCertErrors != SslPolicyErrors.None)
+                        throw new TlsCertificateValidationException(proxyCertErrors);
+                    throw;
                 }
             }
         }
@@ -438,7 +509,18 @@ namespace ApexConnect.Services
                     for (int i = 0; i < lines.Length; i++)
                     {
                         string trimmed = lines[i].Trim();
-                        if (trimmed == "# BEGIN APEXCONNECT") { inOurBlock = true; continue; }
+                        if (trimmed == "# BEGIN APEXCONNECT")
+                        {
+                            bool hasClosingEnd = false;
+                            for (int j = i + 1; j < lines.Length; j++)
+                            {
+                                string nextTrim = lines[j].Trim();
+                                if (nextTrim == "# END APEXCONNECT") { hasClosingEnd = true; break; }
+                                if (nextTrim == "# BEGIN APEXCONNECT") break;
+                            }
+                            if (hasClosingEnd) inOurBlock = true;
+                            continue;
+                        }
                         if (trimmed == "# END APEXCONNECT") { inOurBlock = false; continue; }
                         if (!inOurBlock && NetworkFixerService.IsEaRespawnHostsLine(lines[i]))
                         {

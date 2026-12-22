@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$SrcRoot = "C:\Users\ne_qub1\.gemini\antigravity\brain\80ac3a19-a9db-4d20-8aa5-62ef813eefe3\scratch\test_flowseal2\zapret-discord-youtube-2.0.0"
+    [Parameter(Mandatory = $true)]
+    [string]$SrcRoot
 )
 
 $ErrorActionPreference = "Stop"

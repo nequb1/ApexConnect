@@ -83,7 +83,7 @@ SOFTWARE.
 ## 4. WinDivert (`WinDivert.dll`, `WinDivert64.sys`)
 - **Repository & Source Code:** https://github.com/basil00/WinDivert
 - **Author:** basil00 (`reqrypt.org/windivert.html`)
-- **Used components:** Unmodified official signed WinDivert library and kernel driver bundled in `assets/zapret_bundle.zip` as required by `winws.exe`.
+- **Used components:** Unmodified official signed WinDivert library and kernel driver bundled in `assets/zapret_bundle.zip` as required by `winws2.exe`.
 - **License:** Dual/Triple-licensed under your choice of **GNU LGPL v3**, **GNU GPL v2**, or **MPL 2.0** (https://www.gnu.org/licenses/lgpl-3.0.html).
 - In compliance with LGPLv3/GPLv2, WinDivert binaries are distributed unmodified and full upstream source code is publicly available at https://github.com/basil00/WinDivert.
 
@@ -91,6 +91,6 @@ SOFTWARE.
 
 ## 5. Cygwin Runtime (`cygwin1.dll`)
 - **Website & Source Code:** https://cygwin.com/ / https://cygwin.com/git.html
-- **Used components:** Unmodified `cygwin1.dll` runtime required by `winws.exe` inside `assets/zapret_bundle.zip`.
+- **Used components:** Unmodified `cygwin1.dll` runtime required by `winws2.exe` inside `assets/zapret_bundle.zip`.
 - **License:** **GNU GPL v3 or later with the Cygwin Linking Exception** (see https://cygwin.com/licensing.html).
 - Source code for the Cygwin DLL is publicly available at https://cygwin.com/git.html.
