@@ -66,6 +66,12 @@ namespace ApexConnect.Services
                                 cfg.ConfigVersion = 14;
                                 SaveConfig(cfg);
                             }
+                            if (cfg.ConfigVersion < 15)
+                            {
+                                cfg.EnableGameFilterUdp = true;
+                                cfg.ConfigVersion = 15;
+                                SaveConfig(cfg);
+                            }
                             return cfg;
                         }
                     }

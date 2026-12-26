@@ -168,6 +168,7 @@ namespace ApexConnect.UI
         private CheckBox _chkAutoPauseDpi;
         private CheckBox _chkAutoResumeDpi;
         private CheckBox _chkDisableQuic;
+        private CheckBox _chkGameFilterUdp;
         private Button _btnAutoFindDpi;
         private volatile bool _isSearchingPreset;
         private readonly SemaphoreSlim _autoSearchLock = new SemaphoreSlim(1, 1);
@@ -1435,7 +1436,18 @@ namespace ApexConnect.UI
                 NetworkFixerService.ApplyBrowserQuicPolicy(on);
                 LoggerService.Info("Для применения изменений QUIC перезапустите браузер. Внешние политики имеют приоритет.");
             };
+            _chkGameFilterUdp = Theme.CreateCheckBox("Игровой обход UDP (GameFilter 1024-65535 для Apex / игр)", _config.EnableGameFilterUdp);
+            _chkGameFilterUdp.Click += (s, e) =>
+            {
+                bool on = _chkGameFilterUdp.IsChecked == true;
+                _config.EnableGameFilterUdp = on;
+                EmbeddedZapretEngine.SetGameFilterUdp(on);
+                LauncherService.SaveConfig(_config);
+                LoggerService.Info("Игровой обход UDP (GameFilter 1024-65535): " + (on ? "включён" : "выключен"));
+                ReloadDpiAfterListChange();
+            };
             dpiStack.Children.Add(_chkAutoSwitchDpi);
+            dpiStack.Children.Add(_chkGameFilterUdp);
             dpiStack.Children.Add(_chkAutoPauseDpi);
             dpiStack.Children.Add(_chkAutoResumeDpi);
             dpiStack.Children.Add(_chkDisableQuic);
@@ -2917,6 +2929,7 @@ namespace ApexConnect.UI
                 LauncherService.EnsureDiscordSkipHostUpdate();
                 NetworkFixerService.ApplyBrowserQuicPolicy(_config.DisableBrowserQuic);
                 EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
+                EmbeddedZapretEngine.SetGameFilterUdp(_config.EnableGameFilterUdp);
 
                 if (NetworkFixerService.IsAdministrator())
                 {
@@ -4173,6 +4186,7 @@ namespace ApexConnect.UI
             {
                 _config.YoutubeWsMode = EmbeddedZapretEngine.YoutubeWsModes[Math.Min(_cmbYoutubeWsMode.SelectedIndex, EmbeddedZapretEngine.YoutubeWsModes.Length - 1)];
                 EmbeddedZapretEngine.SetYoutubeWsMode(_config.YoutubeWsMode);
+                EmbeddedZapretEngine.SetGameFilterUdp(_config.EnableGameFilterUdp);
             }
             _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true;
             _config.AutoPauseZapretForApex = _chkAutoPauseDpi.IsChecked == true;

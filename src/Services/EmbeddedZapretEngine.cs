@@ -157,6 +157,18 @@ namespace ApexConnect.Services
             get { return _activePresetName; }
         }
 
+        private static volatile bool _enableGameFilterUdp = true;
+
+        public static bool EnableGameFilterUdp
+        {
+            get { return _enableGameFilterUdp; }
+        }
+
+        public static void SetGameFilterUdp(bool enabled)
+        {
+            _enableGameFilterUdp = enabled;
+        }
+
         public static string YoutubeWsMode
         {
             get { return _youtubeWsMode; }
@@ -630,7 +642,17 @@ namespace ApexConnect.Services
             }
 
             // Ensure Youtube profile inherits ipset-exclude (--import=i) if it does not already import i or h
+            // And when GameFilter UDP is enabled, expand UDP port placeholder 12 -> 1024-65535 and drop dummy ipset-all.txt
+            // while keeping --import=i (private/LAN/Fake-IP exclusions) and --out-range=-n2/-n4 (first packets only)
             string[] resolvedBlocks = template.Split(new[] { " --new " }, StringSplitOptions.None);
+            if (_enableGameFilterUdp && resolvedBlocks.Length > 0)
+            {
+                resolvedBlocks[0] = Regex.Replace(
+                    resolvedBlocks[0],
+                    @"(--wf-udp-out=[^\s]*),12(?=\s|$)",
+                    "$1,1024-65535",
+                    RegexOptions.IgnoreCase);
+            }
             for (int i = 0; i < resolvedBlocks.Length; i++)
             {
                 if (HasProfileName(resolvedBlocks[i], "Youtube") &&
@@ -638,6 +660,12 @@ namespace ApexConnect.Services
                     resolvedBlocks[i].IndexOf("--import=h", StringComparison.OrdinalIgnoreCase) < 0)
                 {
                     resolvedBlocks[i] = Regex.Replace(resolvedBlocks[i], @"--name=""Youtube""", "--name=\"Youtube\" --import=i", RegexOptions.IgnoreCase);
+                }
+                if (_enableGameFilterUdp && HasProfileName(resolvedBlocks[i], "GameFilter UDP"))
+                {
+                    resolvedBlocks[i] = Regex.Replace(resolvedBlocks[i], @"--filter-udp=12(?=\s|$)", "--filter-udp=1024-65535", RegexOptions.IgnoreCase);
+                    resolvedBlocks[i] = Regex.Replace(resolvedBlocks[i], @"--ipset=""\{LISTS\}ipset-all\.txt""\s*", "", RegexOptions.IgnoreCase);
+                    resolvedBlocks[i] = Regex.Replace(resolvedBlocks[i], @"\s{2,}", " ").Trim();
                 }
             }
             template = string.Join(" --new ", resolvedBlocks);

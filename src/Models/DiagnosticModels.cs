@@ -157,6 +157,7 @@ namespace ApexConnect.Models
             UpstreamPass = "";
             FailoverProxyList = "socks5://127.0.0.1:1080\nsocks5://127.0.0.1:2080\nhttp://127.0.0.1:2081";
             EnableBuiltInDpiEngine = true;
+            EnableGameFilterUdp = true;
             BuiltInDpiPreset = "ALT14 (v2)";
             YoutubeWsMode = "ws-4k";
             AutoSwitchDpiPreset = true;
@@ -173,7 +174,7 @@ namespace ApexConnect.Models
             MinimizeToTrayOnClose = true;
             EnablePopularSites = true;
             UpdateRepoSlug = "nequb1/ApexConnect";
-            ConfigVersion = 14;
+            ConfigVersion = 15;
         }
 
         public int ConfigVersion { get; set; }
@@ -215,6 +216,7 @@ namespace ApexConnect.Models
         public string UpstreamPass { get; set; }
         public string FailoverProxyList { get; set; }
         public bool EnableBuiltInDpiEngine { get; set; }
+        public bool EnableGameFilterUdp { get; set; }
         public string BuiltInDpiPreset { get; set; }
         public string YoutubeWsMode { get; set; }
         public bool AutoSwitchDpiPreset { get; set; }
