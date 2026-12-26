@@ -87,7 +87,7 @@ namespace ApexConnect.Services
             return await ResolveSystemIpv4Async(hostname, 1200, ct).ConfigureAwait(false);
         }
 
-        private static bool IsValidPublicIpv4(IPAddress ip)
+        internal static bool IsValidPublicIpv4(IPAddress ip)
         {
             if (ip == null || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
                 return false;
@@ -103,6 +103,8 @@ namespace ApexConnect.Services
             if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) // RFC 1918 172.16.0.0/12
                 return false;
             if (b[0] == 192 && b[1] == 168) // RFC 1918 192.168.0.0/16
+                return false;
+            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) // RFC 2544 / Fake-IP TUN (Clash/sing-box/Mihomo)
                 return false;
             return true;
         }

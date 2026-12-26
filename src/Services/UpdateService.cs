@@ -29,8 +29,8 @@ namespace ApexConnect.Services
 
     public static class UpdateService
     {
-        public const string CurrentVersion = "6.0.1";
-        public const string DisplayVersion = "6.0.1";
+        public const string CurrentVersion = "6.0.2";
+        public const string DisplayVersion = "6.0.2";
         public const string DefaultRepoSlug = "nequb1/ApexConnect";
         private const long MaxUpdateDownloadBytes = 64L * 1024 * 1024;
         private const string UninstallSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ApexConnect";

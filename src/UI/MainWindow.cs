@@ -170,6 +170,7 @@ namespace ApexConnect.UI
         private CheckBox _chkDisableQuic;
         private Button _btnAutoFindDpi;
         private volatile bool _isSearchingPreset;
+        private readonly SemaphoreSlim _autoSearchLock = new SemaphoreSlim(1, 1);
         private int _watchdogTickCounter;
         private int _watchdogBusy;
         private int _dpiToggleBusy;
@@ -1403,6 +1404,16 @@ namespace ApexConnect.UI
             ytWsRow.Children.Add(_cmbYoutubeWsMode);
             ytWsRow.Children.Add(_btnAutoFindWs);
             dpiStack.Children.Add(ytWsRow);
+
+            var ytWsHint = new TextBlock
+            {
+                Text = "Совет: если YouTube впервые переключил ролик на новый зарубежный сервер и видео зависло — обновите страницу (F5) один раз. После этого сервер кэшируется на 6 часов.",
+                Foreground = Theme.TextSecondary,
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, -4, 0, 10)
+            };
+            dpiStack.Children.Add(ytWsHint);
 
             _chkAutoSwitchDpi = Theme.CreateCheckBox("Проверять связь при запуске и подбирать профиль при сбоях", _config.AutoSwitchDpiPreset);
             _chkAutoSwitchDpi.Click += (s, e) => { _config.AutoSwitchDpiPreset = _chkAutoSwitchDpi.IsChecked == true; LauncherService.SaveConfig(_config); };
@@ -3449,14 +3460,17 @@ namespace ApexConnect.UI
 
         private async Task RunAutoSearchYoutubeWsAsync(bool earlyExitOnFast = false)
         {
-            if (_isSearchingPreset) return;
+            if (!_autoSearchLock.Wait(0)) return;
+            if (_isSearchingPreset) { _autoSearchLock.Release(); return; }
             if (!NetworkFixerService.IsAdministrator())
             {
+                _autoSearchLock.Release();
                 RunAdminSync(() => { });
                 return;
             }
             if (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning())
             {
+                _autoSearchLock.Release();
                 LoggerService.Warn("Apex Legends запущен — подбор YouTube WS отключён при активной автопаузе.");
                 return;
             }
@@ -3474,17 +3488,24 @@ namespace ApexConnect.UI
             bool completedNormally = false;
             try
             {
-                SyncConfigFromUi();
+                try
+                {
+                    SyncConfigFromUi();
                 preset = _config.BuiltInDpiPreset;
                 initialMode = _config.YoutubeWsMode ?? EmbeddedZapretEngine.DefaultYoutubeWsMode;
                 string bestMode = initialMode;
                 int bestYtMs = int.MaxValue;
                 int bestKbps = -1;
+                int bestExtOk = -1;
                 bool anyFull = false;
                 bool anyFastWs = false;
 
                 foreach (string mode in EmbeddedZapretEngine.YoutubeWsModes)
                 {
+                    // During fast background auto-recovery, skip the mode that just failed twice (if all others fail, initialMode is restored automatically)
+                    if (earlyExitOnFast && string.Equals(mode, initialMode, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     string reason;
                     if (!CanStartDpiNow(false, out reason))
                         break;
@@ -3493,28 +3514,34 @@ namespace ApexConnect.UI
                     _dpiEngineStatusText.Text = string.Format("Проверка YouTube WS ({0})...", mode);
 
                     int kbps = -1;
+                    int extOk = 0;
                     DpiProbeScore sc = await Task.Run(async () =>
                     {
                         EmbeddedZapretEngine.SetYoutubeWsMode(mode);
                         EmbeddedZapretEngine.Start(preset);
                         await Task.Delay(1200, _shutdownCts.Token).ConfigureAwait(false);
                         DpiProbeScore s = await EmbeddedZapretEngine.ProbeDiscordAndYouTubeDirectAsync(_shutdownCts.Token).ConfigureAwait(false);
-                        // Real playback test on the actual rrX---sn-*.googlevideo.com node (3 MB on a fresh connection)
-                        kbps = await EmbeddedZapretEngine.MeasureGooglevideoThroughputAsync(_shutdownCts.Token).ConfigureAwait(false);
+                        // Real playback test on rotating video pool + external foreign GGC reachability check in parallel
+                        Task<int> speedTask = EmbeddedZapretEngine.MeasureGooglevideoThroughputAsync(_shutdownCts.Token);
+                        Task<int> extTask = EmbeddedZapretEngine.ProbeExternalGgcNodesAsync(_shutdownCts.Token);
+                        await Task.WhenAll(speedTask, extTask).ConfigureAwait(false);
+                        kbps = speedTask.Result;
+                        extOk = extTask.Result;
                         return s;
                     });
 
                     LoggerService.Info(string.Format(
-                        "Тест YouTube WS [{0}]: YouTube={1} ({2} мс), видеопоток={3}, Discord={4} ({5}/3)",
+                        "Тест YouTube WS [{0}]: YouTube={1} ({2} мс), видеопоток={3}, внешние GGC={4}/3, Discord={5} ({6}/3)",
                         mode,
                         sc.YouTubeOk ? "OK" : "FAIL (" + sc.YouTubeDetail + ")",
                         sc.YouTubeLatencyMs,
                         kbps > 0 ? (kbps / 1024.0).ToString("0.0") + " МБ/с" : "FAIL",
+                        extOk,
                         sc.AllDiscordOk ? "OK" : "FAIL",
                         sc.Score));
 
                     int ytMs = sc.YouTubeLatencyMs > 0 ? sc.YouTubeLatencyMs : int.MaxValue;
-                    bool full = sc.YtWebOk && (!_config.EnableDiscord || sc.AllDiscordOk) && kbps > 0;
+                    bool full = sc.YouTubeOk && (!_config.EnableDiscord || sc.AllDiscordOk) && kbps > 0;
                     bool isDisabled = string.Equals(mode, "disabled", StringComparison.OrdinalIgnoreCase);
                     bool bestIsDisabled = string.Equals(bestMode, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (full)
@@ -3526,21 +3553,33 @@ namespace ApexConnect.UI
                         bool skipDisabled = isDisabled && anyFastWs;
                         if (!skipDisabled)
                         {
-                            bool betterThroughput = isDisabled && !bestIsDisabled
-                                ? kbps > bestKbps * 1.15
-                                : kbps > bestKbps * 1.05;
-                            bool fasterLatencyTie = !isDisabled && (!anyFastWs || kbps >= 4096) && kbps >= bestKbps * 0.95 && ytMs < bestYtMs;
-                            if (!anyFull || (bestIsDisabled && !isDisabled && kbps >= bestKbps * 0.85) || betterThroughput || fasterLatencyTie)
+                            // External GGC (>= 2/3) breaks ties ONLY when the candidate achieves at least 75% of the best speed
+                            // (or both are 4K60-capable >= 4096 KiB/s), so a slow mode never beats a fast one on GGC probe alone
+                            bool currExtGood = extOk >= 2;
+                            bool bestExtGood = bestExtOk >= 2;
+                            bool comparableSpeed = bestKbps <= 0 || kbps >= bestKbps * 0.75 || (kbps >= 4096 && bestKbps >= 4096);
+                            bool betterExtTier = currExtGood && !bestExtGood && comparableSpeed;
+                            bool worseExtTier = !currExtGood && bestExtGood && (bestKbps >= kbps * 0.75 || (bestKbps >= 4096 && kbps >= 4096));
+
+                            if (!worseExtTier)
                             {
-                                anyFull = true;
-                                bestMode = mode;
-                                bestKbps = kbps;
-                                bestYtMs = ytMs;
+                                bool betterThroughput = isDisabled && !bestIsDisabled
+                                    ? kbps > bestKbps * 1.15
+                                    : kbps > bestKbps * 1.05;
+                                bool fasterLatencyTie = !isDisabled && (!anyFastWs || kbps >= 4096) && kbps >= bestKbps * 0.95 && ytMs < bestYtMs;
+                                if (!anyFull || betterExtTier || (bestIsDisabled && !isDisabled && kbps >= bestKbps * 0.85) || betterThroughput || fasterLatencyTie)
+                                {
+                                    anyFull = true;
+                                    bestMode = mode;
+                                    bestKbps = kbps;
+                                    bestYtMs = ytMs;
+                                    bestExtOk = extOk;
+                                }
                             }
                         }
 
-                        // During automatic background recovery, stop as soon as a fast ws-* mode (>= 6.0 MB/s) is found
-                        if (earlyExitOnFast && !isDisabled && kbps >= 6144 && sc.YouTubeOk)
+                        // During automatic background recovery, stop immediately once a fast ws-* mode (>= 4.0 MiB/s) ALSO passes external GGC (>= 2/3)
+                        if (earlyExitOnFast && !isDisabled && kbps >= 4096 && extOk >= 2 && sc.YouTubeOk)
                             break;
                     }
                 }
@@ -3577,24 +3616,37 @@ namespace ApexConnect.UI
                 LoggerService.Success(string.Format("Автоподбор YouTube WS завершён: выбран '{0}' ({1} мс, видеопоток {2}).",
                     bestMode, bestYtMs < int.MaxValue ? bestYtMs.ToString() : "—",
                     bestKbps > 0 ? (bestKbps / 1024.0).ToString("0.0") + " МБ/с" : "—"));
+                ShowTrayNotification(
+                    "ApexConnect — YouTube WS обновлён",
+                    string.Format("Выбран режим '{0}' ({1}). Если текущий ролик завис — обновите страницу (F5) один раз.",
+                        bestMode, bestKbps > 0 ? (bestKbps / 1024.0).ToString("0.0") + " МБ/с" : "OK"),
+                    System.Windows.Forms.ToolTipIcon.Info);
             }
-            catch (Exception ex)
-            {
-                LoggerService.Warn("Ошибка автоподбора YouTube WS: " + ex.Message);
-            }
-            finally
-            {
+                catch (Exception ex)
+                {
+                    LoggerService.Warn("Ошибка автоподбора YouTube WS: " + ex.Message);
+                }
+
                 string wsFinallyBlock;
                 if (!completedNormally && !_forceRealExit && CanStartDpiNow(false, out wsFinallyBlock))
                 {
-                    try
+                    string restoreMode = initialMode;
+                    string restorePreset = preset;
+                    await Task.Run(() =>
                     {
-                        EmbeddedZapretEngine.SetYoutubeWsMode(initialMode);
-                        EmbeddedZapretEngine.Start(preset);
-                    }
-                    catch { }
+                        try
+                        {
+                            EmbeddedZapretEngine.SetYoutubeWsMode(restoreMode);
+                            EmbeddedZapretEngine.Start(restorePreset);
+                        }
+                        catch { }
+                    });
                 }
+            }
+            finally
+            {
                 _isSearchingPreset = false;
+                _autoSearchLock.Release();
                 if (_btnAutoFindDpi != null) _btnAutoFindDpi.IsEnabled = true;
                 if (_btnAutoFindWs != null)
                 {
@@ -3607,9 +3659,11 @@ namespace ApexConnect.UI
 
         private async Task RunAutoSearchDpiAsync(bool restartDiscordAfter)
         {
-            if (_isSearchingPreset) return;
+            if (!_autoSearchLock.Wait(0)) return;
+            if (_isSearchingPreset) { _autoSearchLock.Release(); return; }
             if (_config.AutoPauseZapretForApex && EmbeddedZapretEngine.IsApexRunning())
             {
+                _autoSearchLock.Release();
                 LoggerService.Warn("Apex Legends запущен — подбор WinDivert-стратегий отключён при активной автопаузе.");
                 return;
             }
@@ -3617,6 +3671,7 @@ namespace ApexConnect.UI
             string searchBlockReason;
             if (!CanStartDpiNow(false, out searchBlockReason))
             {
+                _autoSearchLock.Release();
                 LoggerService.Warn("Автоподбор отложен: " + searchBlockReason);
                 return;
             }
@@ -3671,6 +3726,11 @@ namespace ApexConnect.UI
                         LoggerService.Success(string.Format(
                             "Автоподбор завершён: выбрана рабочая стратегия '{0}' [YouTube WS: {1}] ({2}/3).",
                             res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k", res.BestScore != null ? res.BestScore.Score : 0));
+                        ShowTrayNotification(
+                            "ApexConnect — Стратегия обновлена",
+                            string.Format("Активна '{0}' [WS: {1}]. Если ролик YouTube завис на новом сервере — нажмите F5 один раз.",
+                                res.SelectedPreset, _config.YoutubeWsMode ?? "ws-4k"),
+                            System.Windows.Forms.ToolTipIcon.Info);
                     }
                     else if (res.BestScore == null || res.BestScore.Score == 0)
                     {
@@ -3712,6 +3772,7 @@ namespace ApexConnect.UI
                     try { searchCts.Dispose(); } catch { }
                 }
                 _isSearchingPreset = false;
+                _autoSearchLock.Release();
                 _btnAutoFindDpi.IsEnabled = true;
                 _btnAutoFindDpi.Content = string.Format("Автоподбор ({0})", EmbeddedZapretEngine.BuiltInPresets.Length);
                 if (_btnAutoFindWs != null) _btnAutoFindWs.IsEnabled = true;
@@ -4163,7 +4224,8 @@ namespace ApexConnect.UI
                             {
                                 _consecutiveDpiFails = 0;
 
-                                // Every 3rd watchdog cycle (~3 min), verify actual googlevideo.com stream throughput and auto-switch WS if stalled/throttled
+                                // Every 3rd watchdog cycle (~3 min), detect real YouTube video stalls (< 256 KiB/s or timeout)
+                                // without disrupting active playback on mild bandwidth dips (256..1024 KiB/s)
                                 if (_config.EnableYouTube && !_forceRealExit && !_shutdownCts.IsCancellationRequested)
                                 {
                                     _ytVideoCheckCycle++;
@@ -4171,21 +4233,29 @@ namespace ApexConnect.UI
                                     {
                                         _ytVideoCheckCycle = 0;
                                         int kbps = await EmbeddedZapretEngine.MeasureGooglevideoThroughputAsync(_shutdownCts.Token).ConfigureAwait(false);
-                                        if (kbps >= 1024)
+                                        if (kbps == -2)
+                                        {
+                                            // YouTube player API did not return a media URL (HTTP 403/429/etc.) — not a DPI stall, do not restart engine
+                                        }
+                                        else if (kbps >= 256)
                                         {
                                             _consecutiveYtVideoFails = 0;
                                         }
                                         else
                                         {
                                             _consecutiveYtVideoFails++;
-                                            bool cooldownOk = (DateTime.UtcNow - _lastAutoWsSwitchUtc).TotalMinutes >= 10;
+                                            bool cooldownOk = (DateTime.UtcNow - _lastAutoWsSwitchUtc).TotalMinutes >= 15;
                                             if (_consecutiveYtVideoFails >= 2 && cooldownOk && !_forceRealExit && !_shutdownCts.IsCancellationRequested)
                                             {
                                                 _consecutiveYtVideoFails = 0;
                                                 _lastAutoWsSwitchUtc = DateTime.UtcNow;
                                                 LoggerService.Warn(kbps > 0
-                                                    ? string.Format("Мониторинг YouTube: устойчивая просадка видеопотока ({0:0.0} МиБ/с) — автоматически подбираю рабочий режим WS...", kbps / 1024.0)
-                                                    : "Мониторинг YouTube: видеопоток не отвечает — автоматически подбираю рабочий режим WS...");
+                                                    ? string.Format("Мониторинг YouTube: видеопоток завис ({0} КиБ/с) — быстро подбираю рабочий режим WS...", kbps)
+                                                    : "Мониторинг YouTube: видеопоток не отвечает — быстро подбираю рабочий режим WS...");
+                                                ShowTrayNotification(
+                                                    "ApexConnect — Восстановление YouTube",
+                                                    "Обнаружено зависание видеопотока — автоматически подбираю рабочий режим WS...",
+                                                    System.Windows.Forms.ToolTipIcon.Warning);
                                                 if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
                                                 {
                                                     Task wsTask = await Dispatcher.InvokeAsync(() => RunAutoSearchYoutubeWsAsync(true));
@@ -4573,6 +4643,28 @@ namespace ApexConnect.UI
                     Visible = true
                 };
                 _trayIcon.DoubleClick += (s, e) => Dispatcher.BeginInvoke(new Action(() => ShowFromTray()));
+            }
+            catch { }
+        }
+
+        private void ShowTrayNotification(string title, string message, System.Windows.Forms.ToolTipIcon icon = System.Windows.Forms.ToolTipIcon.Info)
+        {
+            if (_isShuttingDown || string.IsNullOrWhiteSpace(message))
+                return;
+            try
+            {
+                if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        try
+                        {
+                            if (!_isShuttingDown && _trayIcon != null && _trayIcon.Visible)
+                                _trayIcon.ShowBalloonTip(5000, title ?? "ApexConnect", message, icon);
+                        }
+                        catch { }
+                    }));
+                }
             }
             catch { }
         }

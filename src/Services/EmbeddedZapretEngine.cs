@@ -603,18 +603,18 @@ namespace ApexConnect.Services
             // and pair --wf-tcp-in=443 with matched wssize_compensate:scale=N + wssize:wsize=1:scale=N.
             if (string.Equals(mode, "ws-disorder", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ctrack-timeouts=60:600:60:60 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
                 ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=4 --in-range=x --lua-desync=wssize:wsize=1:scale=4 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-fake", StringComparison.OrdinalIgnoreCase))
             {
-                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --blob=gz:0x00000000", lua);
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ctrack-timeouts=60:600:60:60 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\" --blob=gz:0x00000000", lua);
                 ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=4 --in-range=x --lua-desync=wssize:wsize=1:scale=4 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-4k", StringComparison.OrdinalIgnoreCase))
             {
                 // scale=5 advertises 1*32=32B during handshake (<< 1 MSS) while unlocking up to 2 MiB TCP window after cutoff for 4K60 on high-RTT CDNs.
-                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ctrack-timeouts=60:600:60:60 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
                 ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=5 --in-range=x --lua-desync=wssize:wsize=1:scale=5 --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6 --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
             else if (string.Equals(mode, "ws-fast", StringComparison.OrdinalIgnoreCase))
@@ -625,7 +625,7 @@ namespace ApexConnect.Services
             else if (string.Equals(mode, "ws-disorder2", StringComparison.OrdinalIgnoreCase))
             {
                 // Strictest TSPU fallback: scale=1 (2B handshake window, 128 KiB compensated ceiling)
-                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
+                ytOpts = string.Format("--wf-tcp-in=443 --wf-tcp-empty=1 --ctrack-timeouts=60:600:60:60 --ipcache-hostname=1 --ipcache-lifetime=21600 --lua-init=@\"{0}wssize-compensate.lua\"", lua);
                 ytProfile = "--name=GooglevideoWS --import=i --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_compensate:scale=1 --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new";
             }
 
@@ -1108,22 +1108,109 @@ namespace ApexConnect.Services
             return client;
         }
 
+        private static readonly string[] ThroughputProbeVideoIds =
+        {
+            "aqz-KE-bpKQ", // 10m 4K60 (popular, typically local GGC)
+            "M7lc1UVf-VE", // 22m YouTube Developers Live (often redirects to external GGC)
+            "LXb3EKWsInQ", // 5m 4K60 (popular, local GGC)
+            "eRsGyueVLvQ", // 15m Sintel Open Movie (mid-popularity)
+            "YE7VzlLtp-4", // 10m Blender Open Movie (different cluster)
+            "R6MlUcmOul8"  // 12m Tears of Steel (less popular / external GGC)
+        };
+        private static int _throughputVideoCursor;
+
+        private static readonly string[] ExternalGgcProbeHosts =
+        {
+            "rr2---sn-ixh7yn7e.googlevideo.com",
+            "rr2---sn-4g5edndk.googlevideo.com",
+            "rr2---sn-4g5ednsd.googlevideo.com"
+        };
+
         /// <summary>
-        /// Measures a short direct media download in KiB/s. A failed measurement returns -1.
+        /// Probes 3 external/foreign googlevideo.com GGC nodes with 2 fresh Connection: close attempts each
+        /// (1st populates ipcache, 2nd validates wssize on SYN). Returns count of reachable nodes (0..3).
+        /// </summary>
+        public static async Task<int> ProbeExternalGgcNodesAsync(CancellationToken ct)
+        {
+            Task<bool>[] tasks = new Task<bool>[ExternalGgcProbeHosts.Length];
+            for (int i = 0; i < ExternalGgcProbeHosts.Length; i++)
+            {
+                string url = "https://" + ExternalGgcProbeHosts[i] + "/generate_204";
+                tasks[i] = ProbeExternalGgcSingleAsync(url, ct);
+            }
+
+            try
+            {
+                bool[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+                int ok = 0;
+                for (int i = 0; i < results.Length; i++)
+                {
+                    if (results[i]) ok++;
+                }
+                return ok;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static async Task<bool> ProbeExternalGgcSingleAsync(string url, CancellationToken ct)
+        {
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                timeoutCts.CancelAfter(6000);
+                CancellationToken tct = timeoutCts.Token;
+                // Attempt 0 warms up ipcache; Attempt 1 strictly verifies GooglevideoWS on SYN (valid HTTP 2xx-4xx confirms TLS+HTTP passed TSPU)
+                for (int attempt = 0; attempt < 2 && !tct.IsCancellationRequested; attempt++)
+                {
+                    try
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                        {
+                            req.Headers.ConnectionClose = true;
+                            using (var resp = await DirectProbeHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, tct).ConfigureAwait(false))
+                            {
+                                int code = (int)resp.StatusCode;
+                                if (attempt == 1)
+                                    return code >= 200 && code < 500;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        if (attempt == 1)
+                            return false;
+                    }
+                    if (attempt == 0)
+                    {
+                        try { await Task.Delay(120, tct).ConfigureAwait(false); } catch { return false; }
+                    }
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Measures a short direct media download in KiB/s across a rotating pool of videos
+        /// (different lengths and popularity, covering both local and external GGC clusters).
+        /// Returns &gt;0 KiB/s on success, -1 on media download stall/timeout, or -2 when YouTube player API itself did not return a media URL (HTTP 403/429/etc.).
         /// </summary>
         public static async Task<int> MeasureGooglevideoThroughputAsync(CancellationToken ct)
         {
-            string[] videoIds = { "aqz-KE-bpKQ", "LXb3EKWsInQ" };
+            int startIdx = (Interlocked.Increment(ref _throughputVideoCursor) & 0x7FFFFFFF) % ThroughputProbeVideoIds.Length;
+            bool anyMediaUrlResolved = false;
             using (var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 budgetCts.CancelAfter(18000);
                 CancellationToken bct = budgetCts.Token;
 
-                for (int vIdx = 0; vIdx < videoIds.Length && !bct.IsCancellationRequested; vIdx++)
+                for (int offset = 0; offset < 3 && !bct.IsCancellationRequested; offset++)
                 {
+                    string videoId = ThroughputProbeVideoIds[(startIdx + offset) % ThroughputProbeVideoIds.Length];
                     try
                     {
-                        string body = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"" + videoIds[vIdx] + "\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+                        string body = "{\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":\"" + videoId + "\",\"contentCheckOk\":true,\"racyCheckOk\":true}";
                         string json;
                         using (var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"))
                         {
@@ -1139,6 +1226,7 @@ namespace ApexConnect.Services
                         Match m = Regex.Match(json ?? "", "\"url\"\\s*:\\s*\"(https://[^\"]+googlevideo\\.com/videoplayback[^\"]+)\"");
                         if (!m.Success)
                             continue;
+                        anyMediaUrlResolved = true;
                         string rawUrl = m.Groups[1].Value.Replace("\\u0026", "&");
                         string targetUrl = rawUrl + "&range=0-3145727";
 
@@ -1179,11 +1267,11 @@ namespace ApexConnect.Services
                     catch
                     {
                         if (bct.IsCancellationRequested)
-                            return -1;
+                            return anyMediaUrlResolved ? -1 : -2;
                     }
                 }
             }
-            return -1;
+            return anyMediaUrlResolved ? -1 : -2;
         }
 
         private static async Task<bool> ProbeBodyDownloadAsync(HttpClient http, string url, int minBytes, CancellationToken ct)
@@ -1534,7 +1622,14 @@ namespace ApexConnect.Services
                     if (sc.AllOk)
                         return sc;
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    LoggerService.Warn(string.Format("Ошибка теста YouTube WS [{0} | {1}]: {2}", preset, wsMode, ex.Message));
+                }
             }
             return null;
         }

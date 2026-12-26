@@ -579,12 +579,68 @@ namespace ApexConnect.Services
             }
         }
 
+        private static bool HasActiveFakeIpTun()
+        {
+            try
+            {
+                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up)
+                        continue;
+                    foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            byte[] b = ua.Address.GetAddressBytes();
+                            if (b[0] == 198 && (b[1] == 18 || b[1] == 19))
+                                return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsHostRoutedToFakeIpTun(string sampleHost)
+        {
+            if (!HasActiveFakeIpTun())
+                return false;
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(sampleHost);
+                if (addrs == null || addrs.Length == 0)
+                    return false;
+                bool hasFakeIp = false;
+                bool hasRealPublicIp = false;
+                foreach (IPAddress ip in addrs)
+                {
+                    if (ip.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+                    byte[] b = ip.GetAddressBytes();
+                    if (b[0] == 198 && (b[1] == 18 || b[1] == 19))
+                        hasFakeIp = true;
+                    else if (DohResolver.IsValidPublicIpv4(ip))
+                        hasRealPublicIp = true;
+                }
+                return hasFakeIp && !hasRealPublicIp;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private List<string> GetPacDomains()
         {
             var domains = new List<string>();
             // Also treat a winws2 restart window as offloaded, so Chrome never caches a PAC that sends googlevideo.com into the slow user-mode proxy
             bool offloadedToWinws = (EmbeddedZapretEngine.IsRunning() || EmbeddedZapretEngine.IsRestarting) && !_config.UseUpstreamProxy;
-            if (_config.EnableApex) domains.AddRange(ApexDomains);
+            // Only bypass ApexDomains in PAC when a Fake-IP TUN (198.18.0.0/15) actually resolves the Apex/EA host into Fake-IP
+            // (preserves PAC protection for split-VPN setups where TUN is up but Apex/EA goes direct)
+            bool skipApexPacForTun = !_config.UseUpstreamProxy &&
+                (IsHostRoutedToFakeIpTun("r5-crossplay.r5prod.stryder.respawn.com") || IsHostRoutedToFakeIpTun("accounts.ea.com"));
+            if (_config.EnableApex && !skipApexPacForTun) domains.AddRange(ApexDomains);
             if (!offloadedToWinws)
             {
                 if (_config.EnableYouTube) domains.AddRange(YouTubeDomains);
@@ -1330,7 +1386,6 @@ namespace ApexConnect.Services
                         ? new[]
                         {
                             DpiStrategy.Direct,
-                            DpiStrategy.OobSniSplit,
                             DpiStrategy.ZapretMultiSplit,
                             DpiStrategy.TcpSniSplit,
                             DpiStrategy.TlsRecordHeaderSplit
@@ -1698,10 +1753,7 @@ namespace ApexConnect.Services
                 var sysIps = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
                 foreach (var ip in sysIps)
                 {
-                    if (ip.AddressFamily == AddressFamily.InterNetwork &&
-                        !IPAddress.IsLoopback(ip) &&
-                        !ip.Equals(IPAddress.Any) &&
-                        !ips.Contains(ip))
+                    if (DohResolver.IsValidPublicIpv4(ip) && !ips.Contains(ip))
                     {
                         ips.Add(ip);
                     }
