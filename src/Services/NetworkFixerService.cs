@@ -737,12 +737,23 @@ namespace ApexConnect.Services
         public static int ClearSafeCaches()
         {
             int deleted = 0;
-            string[] safeDirs =
+            var safeDirs = new List<string>
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Steam", "htmlcache"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Origin", "Origin", "Telemetry"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Electronic Arts", "EA Desktop", "cache")
             };
+
+            string apexAssetsDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "Saved Games", "Respawn", "Apex", "assets");
+            if (Directory.Exists(apexAssetsDir))
+            {
+                if (EmbeddedZapretEngine.IsApexRunning())
+                    LoggerService.Warn("Apex Legends запущен — кэш Saved Games\\Respawn\\Apex\\assets пропущен (закройте игру для очистки).");
+                else
+                    safeDirs.Add(apexAssetsDir);
+            }
 
             foreach (string dir in safeDirs)
             {

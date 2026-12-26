@@ -1846,9 +1846,9 @@ namespace ApexConnect.UI
                 () => RunAdminTaskAsync(() => Task.Run(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null))),
                 "Каталоги Apex Legends и движка добавлены в исключения Защитника Windows.",
                 Theme.BgInput, false);
-            addHostsBtn(hostsBtns, "Очистить кэш Steam/EA",
+            addHostsBtn(hostsBtns, "Очистить кэш Apex / Steam / EA",
                 () => Task.Run(() => NetworkFixerService.ClearSafeCaches()),
-                "Безопасные кэши Steam / EA и системный DNS очищены.",
+                "Безопасные кэши Apex (assets), Steam, EA и DNS очищены (настройки сохранены).",
                 Theme.BgInput, false);
             hostsStack.Children.Add(hostsBtns);
             hostsStack.Children.Add(hostsStatus);
