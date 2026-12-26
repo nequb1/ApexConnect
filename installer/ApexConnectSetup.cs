@@ -1641,8 +1641,8 @@ namespace ApexConnectInstaller
             {
                 await Task.Run(() =>
                 {
-                    SetProgress(10, "Остановка запущенных процессов...", "→ Проверка активных процессов ApexConnect / winws...");
-                    StopRunningProcesses(targetDir);
+                    SetProgress(10, "Поиск и удаление старых копий...", "→ Проверка активных процессов и установленных копий ApexConnect...");
+                    CleanupPreviousInstallations(targetDir, _installAllUsers);
                     Thread.Sleep(250);
 
                     SetProgress(30, "Подготовка папки установки...", "→ Создание каталога: " + targetDir);
@@ -1926,6 +1926,194 @@ namespace ApexConnectInstaller
                 }
                 catch { }
             }
+        }
+
+        private void CleanupPreviousInstallations(string targetDir, bool installAllUsers)
+        {
+            string normTarget = NormalizeDirWithTrailingSep(targetDir);
+            string selfExe = "";
+            try { selfExe = System.IO.Path.GetFullPath(Assembly.GetExecutingAssembly().Location); } catch { }
+            string selfDir = !string.IsNullOrEmpty(selfExe) ? NormalizeDirWithTrailingSep(System.IO.Path.GetDirectoryName(selfExe) ?? "") : "";
+
+            var oldDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addCandidate = dir =>
+            {
+                if (string.IsNullOrWhiteSpace(dir)) return;
+                try
+                {
+                    string full = System.IO.Path.GetFullPath(dir.Trim().Trim('"'));
+                    if (!Directory.Exists(full)) return;
+                    if (!File.Exists(System.IO.Path.Combine(full, "ApexConnect.exe")) &&
+                        !File.Exists(System.IO.Path.Combine(full, "Uninstall.exe")))
+                        return;
+                    string norm = NormalizeDirWithTrailingSep(full);
+                    if (!string.Equals(norm, normTarget, StringComparison.OrdinalIgnoreCase))
+                        oldDirs.Add(full);
+                }
+                catch { }
+            };
+
+            // 1. Registered Uninstall locations (HKLM + HKCU)
+            foreach (RegistryKey hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+            {
+                try
+                {
+                    using (var key = hive.OpenSubKey(UninstallSubKey, false))
+                    {
+                        if (key != null)
+                        {
+                            string loc = key.GetValue("InstallLocation") as string;
+                            if (!string.IsNullOrWhiteSpace(loc)) addCandidate(loc);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. HKCU Run autostart target
+            try
+            {
+                using (var runKey = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", false))
+                {
+                    string val = runKey != null ? runKey.GetValue(AppName) as string : null;
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        string cleaned = val.Trim();
+                        if (cleaned.StartsWith("\""))
+                        {
+                            int endQ = cleaned.IndexOf('"', 1);
+                            if (endQ > 1) cleaned = cleaned.Substring(1, endQ - 1);
+                        }
+                        else
+                        {
+                            int sp = cleaned.IndexOf(' ');
+                            if (sp > 0) cleaned = cleaned.Substring(0, sp);
+                        }
+                        if (!string.IsNullOrWhiteSpace(cleaned))
+                            addCandidate(System.IO.Path.GetDirectoryName(cleaned));
+                    }
+                }
+            }
+            catch { }
+
+            // 3. Running ApexConnect processes (catches portable copies too)
+            Process[] runningApex = null;
+            try
+            {
+                runningApex = Process.GetProcessesByName("ApexConnect");
+                foreach (Process p in runningApex)
+                {
+                    try
+                    {
+                        if (!p.HasExited && p.MainModule != null && !string.IsNullOrEmpty(p.MainModule.FileName))
+                            addCandidate(System.IO.Path.GetDirectoryName(p.MainModule.FileName));
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (runningApex != null)
+                    foreach (Process p in runningApex) { try { p.Dispose(); } catch { } }
+            }
+
+            // 4. Standard installation / common portable locations
+            addCandidate(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppName));
+            addCandidate(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName));
+            addCandidate(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "apeconnect"));
+            addCandidate(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), AppName));
+
+            // Stop all running ApexConnect / winws processes in targetDir and every discovered oldDir
+            StopRunningProcesses(targetDir);
+            foreach (string oldDir in oldDirs)
+                StopRunningProcesses(oldDir);
+            StopWinDivertServices();
+            Thread.Sleep(250);
+
+            // Clean orphaned PAC from previous sessions
+            CleanupSystemPacAndBrowserPolicies();
+
+            // Clean old engine binaries & staged updates while preserving user lists & config.json
+            try
+            {
+                string localApp = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppName);
+                DeleteDirIfExists(System.IO.Path.Combine(localApp, "update"));
+                string engineDir = System.IO.Path.Combine(localApp, "engine");
+                if (Directory.Exists(engineDir))
+                {
+                    DeleteDirIfExists(System.IO.Path.Combine(engineDir, "bin"));
+                    DeleteDirIfExists(System.IO.Path.Combine(engineDir, "lua"));
+                    DeleteIfExists(System.IO.Path.Combine(engineDir, "presets.tsv"));
+                    DeleteIfExists(System.IO.Path.Combine(engineDir, ".bundle_version"));
+                }
+            }
+            catch { }
+
+            // Remove old shortcuts in both scopes so stale links do not remain after scope change
+            try
+            {
+                DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"));
+                DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName));
+                if (IsAdministrator())
+                {
+                    DeleteIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), AppName + ".lnk"));
+                    DeleteDirIfExists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), AppName));
+                }
+            }
+            catch { }
+
+            // Remove each previous installation copy (only ApexConnect files + empty dir)
+            int removedCount = 0;
+            foreach (string oldDir in oldDirs)
+            {
+                try
+                {
+                    string oldExe = System.IO.Path.Combine(oldDir, "ApexConnect.exe");
+                    string oldCfg = System.IO.Path.Combine(oldDir, "ApexConnect.exe.config");
+                    string oldUninst = System.IO.Path.Combine(oldDir, "Uninstall.exe");
+
+                    ApplyRunAsAdminFlag(oldExe, false, IsAdministrator());
+                    ConfigureAutostart(oldExe, false);
+                    DeleteMatchingUninstallKey(Registry.CurrentUser, oldDir);
+                    if (IsAdministrator())
+                        DeleteMatchingUninstallKey(Registry.LocalMachine, oldDir);
+
+                    DeleteIfExists(oldExe);
+                    DeleteIfExists(oldCfg);
+                    DeleteIfExists(oldExe + ".bak");
+                    DeleteIfExists(oldCfg + ".bak");
+                    if (!string.Equals(oldUninst, selfExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        DeleteIfExists(oldUninst);
+                        DeleteIfExists(oldUninst + ".bak");
+                    }
+
+                    string normOld = NormalizeDirWithTrailingSep(oldDir);
+                    if (!string.Equals(normOld, selfDir, StringComparison.OrdinalIgnoreCase) && Directory.Exists(oldDir))
+                    {
+                        try
+                        {
+                            if (Directory.GetFileSystemEntries(oldDir).Length == 0)
+                                Directory.Delete(oldDir, false);
+                        }
+                        catch { }
+                    }
+                    removedCount++;
+                }
+                catch { }
+            }
+
+            // Also clear opposite-scope Uninstall key so no duplicate entry remains in Apps & Features
+            if (installAllUsers)
+                DeleteMatchingUninstallKey(Registry.CurrentUser, targetDir);
+            else if (IsAdministrator())
+                DeleteMatchingUninstallKey(Registry.LocalMachine, targetDir);
+
+            SetProgress(24, "Очистка завершена.",
+                removedCount > 0
+                    ? string.Format("✓ Удалены старые копии ({0}) и очищен кэш движка", removedCount)
+                    : "✓ Предыдущие копии не найдены, кэш движка подготовлен");
         }
 
         private static void StopRunningProcesses(string targetDir = null)
