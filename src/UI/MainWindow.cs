@@ -1779,14 +1779,79 @@ namespace ApexConnect.UI
             hostsStack.Children.Add(Theme.CreateSubtitle(
                 "Закрепление проверенных IP через DoH в hosts, очистка кэшей Steam/EA и исключения Defender."));
 
+            var hostsStatus = new TextBlock
+            {
+                Text = "Нажмите нужное действие — результат отобразится здесь.",
+                Foreground = Theme.TextSecondary,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+
+            Action<WrapPanel, string, Func<Task>, string, Brush, bool> addHostsBtn = (panel, label, work, doneMsg, bg, light) =>
+            {
+                var btn = CreateChipButton(label, bg, light);
+                btn.Click += async (s, e) =>
+                {
+                    if (!btn.IsEnabled) return;
+                    btn.IsEnabled = false;
+                    btn.Content = "Выполняется...";
+                    hostsStatus.Foreground = Theme.AccentBlue;
+                    hostsStatus.Text = "→ Выполняется: " + label + "...";
+                    bool ok = false;
+                    try
+                    {
+                        await work();
+                        ok = true;
+                        hostsStatus.Foreground = Theme.StatusGreen;
+                        hostsStatus.Text = "✓ " + doneMsg + " (" + DateTime.Now.ToString("HH:mm:ss") + ")";
+                        btn.Content = "✓ Готово";
+                    }
+                    catch (Exception ex)
+                    {
+                        LoggerService.Error(ex.Message);
+                        hostsStatus.Foreground = Theme.StatusRed;
+                        hostsStatus.Text = "✗ Ошибка: " + ex.Message;
+                        MessageBox.Show(ex.Message, "ApexConnect", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+
+                    if (ok)
+                    {
+                        try { await Task.Delay(1600); } catch { }
+                    }
+                    btn.Content = label;
+                    btn.IsEnabled = true;
+                };
+                panel.Children.Add(btn);
+            };
+
             var hostsBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-            AddAsyncActionChip(hostsBtns, "Записать DoH IP в hosts", () => RunAdminTaskAsync(() => NetworkFixerService.PinCleanIpsToHostsAsync()), Theme.StatusGreen, true);
-            AddActionChip(hostsBtns, "Очистить hosts от EA/Respawn", () => RunAdminSync(() => NetworkFixerService.CleanHosts()), Theme.BgInput, false);
-            AddActionChip(hostsBtns, "Фикс SCHANNEL (=0)", () => RunAdminSync(() => NetworkFixerService.FixSchannelRegistry()), Theme.BgInput, false);
-            AddActionChip(hostsBtns, "Починить EA Javelin", () => RepairJavelinAction(), Theme.AccentBlue, true);
-            AddActionChip(hostsBtns, "Исключения Defender (Apex + ApexConnect)", () => RunAdminSync(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null)), Theme.BgInput, false);
-            AddActionChip(hostsBtns, "Очистить кэш Steam/EA", () => NetworkFixerService.ClearSafeCaches(), Theme.BgInput, false);
+            addHostsBtn(hostsBtns, "Записать DoH IP в hosts",
+                () => RunAdminTaskAsync(() => NetworkFixerService.PinCleanIpsToHostsAsync()),
+                "Проверенные DoH-маршруты записаны в hosts и DNS-кэш очищен.",
+                Theme.StatusGreen, true);
+            addHostsBtn(hostsBtns, "Очистить hosts от EA/Respawn",
+                () => RunAdminTaskAsync(() => Task.Run(() => NetworkFixerService.CleanHosts())),
+                "Файл hosts очищен от записей EA / Respawn / ApexConnect.",
+                Theme.BgInput, false);
+            addHostsBtn(hostsBtns, "Фикс SCHANNEL (=0)",
+                () => RunAdminTaskAsync(() => Task.Run(() => NetworkFixerService.FixSchannelRegistry())),
+                "Параметр SCHANNEL\\ManualCredValidation = 0 успешно применён.",
+                Theme.BgInput, false);
+            addHostsBtn(hostsBtns, "Починить EA Javelin",
+                () => { RepairJavelinAction(); return Task.FromResult(0); },
+                "Команда запуска/ремонта EA Javelin выполнена.",
+                Theme.AccentBlue, true);
+            addHostsBtn(hostsBtns, "Исключения Defender (Apex + ApexConnect)",
+                () => RunAdminTaskAsync(() => Task.Run(() => NetworkFixerService.AddDefenderExclusion(_steamInfo != null ? _steamInfo.ApexDir : null))),
+                "Каталоги Apex Legends и движка добавлены в исключения Защитника Windows.",
+                Theme.BgInput, false);
+            addHostsBtn(hostsBtns, "Очистить кэш Steam/EA",
+                () => Task.Run(() => NetworkFixerService.ClearSafeCaches()),
+                "Безопасные кэши Steam / EA и системный DNS очищены.",
+                Theme.BgInput, false);
             hostsStack.Children.Add(hostsBtns);
+            hostsStack.Children.Add(hostsStatus);
             stack.Children.Add(Theme.CreateCard(hostsStack));
 
             scroll.Content = stack;
